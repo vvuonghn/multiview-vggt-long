@@ -16,6 +16,14 @@ from waymo_open_dataset import dataset_pb2
 import tqdm
 from PIL import Image
 
+CAMERA_DIR_NAMES = {
+    dataset_pb2.CameraName.FRONT: "front",
+    dataset_pb2.CameraName.FRONT_LEFT: "front_left",
+    dataset_pb2.CameraName.FRONT_RIGHT: "front_right",
+    dataset_pb2.CameraName.SIDE_LEFT: "side_left",
+    dataset_pb2.CameraName.SIDE_RIGHT: "side_right",
+}
+
 def storePly(path, xyz, rgb, t=None):
     # Define the dtype for the structured array
     dtype = [('x', 'f4'), ('y', 'f4'), ('z', 'f4'),
@@ -45,6 +53,13 @@ def get_val_frames(num_frames, test_every=None, train_every=None):
         val_frames = (set(np.arange(num_frames)) - train_frames) if train_every > 1 else train_frames
 
     return list(val_frames)
+
+def write_camera_poses(path, poses):
+    with open(path, 'w') as f:
+        for RT in poses:
+            flattened_pose = RT.flatten()
+            line = ' '.join([f'{val:.6f}' for val in flattened_pose])
+            f.write(line + '\n')
 
 def parse_range_image_and_camera_projection(frame):
     """Parse range images and camera projections given a frame.
@@ -367,6 +382,7 @@ def _process_frame(task):
     points_color = np.zeros((points.shape[0], 3), dtype=np.float32)
     counts = np.zeros((points.shape[0],), dtype=np.float32)
     camera_results = []
+    world_points = points.squeeze(-1)
     # for idx, (img, cam) in enumerate(zip(frame.images, frame.context.camera_calibrations)):
     for idx, img in enumerate(frame.images):
         # if idx not in args.select_camera:
@@ -407,8 +423,12 @@ def _process_frame(task):
             depth_mask[proj_uv[:, 1], proj_uv[:, 0]] = True
             depth_result = (depth_map, depth_mask)
 
+        camera_pcd = None
+        camera_pcd_rgb = None
         if not is_val:
             mask_total = np.bitwise_or(mask, mask_total)
+            camera_points = world_points[mask]
+            camera_color = None
             if use_color:
                 proj_pts = torch.tensor(proj_pts, dtype=torch.float32)
                 proj_pts[..., 0] /= W
@@ -416,8 +436,28 @@ def _process_frame(task):
                 proj_pts = proj_pts * 2.0 - 1.0
                 image_np = np.array(image_pil.convert("RGB")) / 255.0
                 image_tensor = torch.tensor(image_np, dtype=torch.float32).permute(2, 0, 1)
-                points_color[mask] += torch.nn.functional.grid_sample(image_tensor[None], proj_pts[None, None], align_corners=True).squeeze().permute(1, 0).detach().cpu().numpy()[mask]
+                sampled_color = torch.nn.functional.grid_sample(
+                    image_tensor[None],
+                    proj_pts[None, None],
+                    align_corners=True,
+                ).squeeze().permute(1, 0).detach().cpu().numpy()
+                points_color[mask] += sampled_color[mask]
                 counts += mask.astype(np.float32)
+                camera_color = sampled_color[mask]
+            if downsample_ratio < 1.0:
+                choice = np.random.permutation(camera_points.shape[0])[:int(camera_points.shape[0] * downsample_ratio)]
+                camera_points = camera_points[choice]
+                if use_color:
+                    camera_color = camera_color[choice]
+            camera_pcd = np.concatenate(
+                [
+                    camera_points,
+                    np.full((camera_points.shape[0], 1), dtype=np.float32, fill_value=fid - first_frame),
+                ],
+                axis=-1,
+            )
+            if use_color:
+                camera_pcd_rgb = camera_color
         camera_results.append({
             "camera_name": img.name,
             "image": bytes(img.image),
@@ -426,6 +466,8 @@ def _process_frame(task):
             "time_stamp": fid - first_frame,
             "is_val": is_val,
             "depth": depth_result,
+            "pcd": camera_pcd,
+            "pcd_rgb": camera_pcd_rgb,
         })
 
     frame_pcd = None
@@ -475,7 +517,7 @@ def main():
     parser.add_argument("--first_frame", default=0, type=int)
     parser.add_argument("--last_frame", default=-1, type=int)
     parser.add_argument("--downsample_ratio", '-r', default=1.0, type=float)
-    parser.add_argument("--select_camera", default=[0], type=int, nargs='+')
+    parser.add_argument("--select_camera", default=[0, 1, 2, 3, 4], type=int, nargs='+')
     parser.add_argument("--use_color", action='store_true')
     parser.add_argument("--use_depth", action='store_true')
     parser.add_argument("--num_workers", default=1, type=int, help="Number of CPU worker processes. Use 1 for the original serial path.")
@@ -490,11 +532,20 @@ def main():
 
     image_folder = os.path.join(dst_path, 'image')
     os.makedirs(image_folder, exist_ok=True)
+    selected_camera_names = [
+        camera_name
+        for camera_name in CAMERA_DIR_NAMES
+        if camera_name - 1 in args.select_camera
+    ]
+    for camera_name in selected_camera_names:
+        os.makedirs(os.path.join(image_folder, CAMERA_DIR_NAMES[camera_name]), exist_ok=True)
 
     depth_folder = None
     if args.use_depth:
         depth_folder = os.path.join(dst_path, 'lidar_depth')
         os.makedirs(depth_folder, exist_ok=True)
+        for camera_name in selected_camera_names:
+            os.makedirs(os.path.join(depth_folder, CAMERA_DIR_NAMES[camera_name]), exist_ok=True)
 
     _configure_tf_threads(args.tf_threads)
 
@@ -544,23 +595,55 @@ def main():
     pcd_rgb = []
     time_stamps = []
     is_val_list = []
-    image_id = 0
+    image_paths = []
+    image_counts = {camera_name: 0 for camera_name in CAMERA_DIR_NAMES}
+    view_outputs = {
+        camera_dir_name: {
+            "RTs": [],
+            "Ks": [],
+            "time_stamps": [],
+            "is_val_list": [],
+            "image_paths": [],
+            "pcd": [],
+            "pcd_rgb": [],
+        }
+        for camera_dir_name in CAMERA_DIR_NAMES.values()
+    }
     for result in results:
         if result.get("skipped"):
             print(result["message"])
             continue
         for cam in result["cameras"]:
-            img_path = os.path.join(image_folder, '{:06d}.jpg'.format(image_id))
+            camera_dir_name = CAMERA_DIR_NAMES[cam["camera_name"]]
+            image_id = image_counts[cam["camera_name"]]
+            rel_img_path = os.path.join("image", camera_dir_name, '{:06d}.jpg'.format(image_id))
+            img_path = os.path.join(dst_path, rel_img_path)
             with open(img_path, 'wb') as f:
                 f.write(cam["image"])
             if args.use_depth and cam["depth"] is not None:
                 depth_map, depth_mask = cam["depth"]
-                np.savez(os.path.join(depth_folder, '{:06d}.npz'.format(image_id)), depth=depth_map, mask=depth_mask)
+                np.savez(
+                    os.path.join(depth_folder, camera_dir_name, '{:06d}.npz'.format(image_id)),
+                    depth=depth_map,
+                    mask=depth_mask,
+                )
             Ks.append(cam["K"])
             RTs.append(cam["RT"])
             time_stamps.append(cam["time_stamp"])
             is_val_list.append(cam["is_val"])
-            image_id += 1
+            image_paths.append(rel_img_path)
+            image_counts[cam["camera_name"]] += 1
+
+            view_output = view_outputs[camera_dir_name]
+            view_output["Ks"].append(cam["K"])
+            view_output["RTs"].append(cam["RT"])
+            view_output["time_stamps"].append(cam["time_stamp"])
+            view_output["is_val_list"].append(cam["is_val"])
+            view_output["image_paths"].append(rel_img_path)
+            if cam["pcd"] is not None:
+                view_output["pcd"].append(cam["pcd"])
+                if args.use_color:
+                    view_output["pcd_rgb"].append(cam["pcd_rgb"])
         if result["pcd"] is not None:
             pcd.append(result["pcd"])
             if args.use_color:
@@ -580,34 +663,51 @@ def main():
     else:
         pcd_rgb = np.random.random((pcd.shape[0], 3)) * 255.0
     storePly(os.path.join(dst_path, "points3d.ply"), pcd[..., :3], pcd_rgb, t=pcd[..., 3:])
-    np.savez(
-        os.path.join(dst_path, 'cameras.npz'),
-        R = RTs[..., :3, :3],
-        T = RTs[..., :3, 3],
-        K = Ks,
-        time_stamps = time_stamps,
-        is_val_list = is_val_list
-    )
-
     print("Get PCD:", pcd.shape)
     print("Get Images and RTs:", RTs.shape[0])
 
-    camera_poses_txt_path = os.path.join(dst_path, 'camera_poses.txt')
-    with open(camera_poses_txt_path, 'w') as f:
-        for i, RT in enumerate(RTs):
-            flattened_pose = RT.flatten()
-            line = ' '.join([f'{val:.6f}' for val in flattened_pose])
-            f.write(line + '\n')
+    for camera_dir_name, view_output in view_outputs.items():
+        if not view_output["RTs"]:
+            continue
 
-    print(f"Cam pose: {camera_poses_txt_path}")
+        view_RTs = np.stack(view_output["RTs"], axis=0)
+        view_Ks = np.stack(view_output["Ks"], axis=0)
+        view_time_stamps = np.array(view_output["time_stamps"], dtype=np.float32)
+        view_is_val_list = np.array(view_output["is_val_list"], dtype=np.bool_)
+        np.savez(
+            os.path.join(dst_path, f'cameras_{camera_dir_name}.npz'),
+            R=view_RTs[..., :3, :3],
+            T=view_RTs[..., :3, 3],
+            K=view_Ks,
+            time_stamps=view_time_stamps,
+            is_val_list=view_is_val_list,
+            image_paths=np.array(view_output["image_paths"]),
+        )
+
+        view_camera_poses_txt_path = os.path.join(dst_path, f'camera_poses_{camera_dir_name}.txt')
+        write_camera_poses(view_camera_poses_txt_path, view_RTs)
+        print(f"Cam pose {camera_dir_name}: {view_camera_poses_txt_path}")
+
+        if view_output["pcd"]:
+            view_pcd = np.concatenate(view_output["pcd"], axis=0)
+            if args.use_color:
+                view_pcd_rgb = np.concatenate(view_output["pcd_rgb"], axis=0) * 255.0
+            else:
+                view_pcd_rgb = np.random.random((view_pcd.shape[0], 3)) * 255.0
+            storePly(
+                os.path.join(dst_path, f"points3d_{camera_dir_name}.ply"),
+                view_pcd[..., :3],
+                view_pcd_rgb,
+                t=view_pcd[..., 3:],
+            )
 
 
 if __name__ == "__main__":
     main()
 
-# python scripts/waymo_cpu.py \
+# python scripts/extract_data_cpu.py \
 # data/waymo_open_dataset_v_1_4_3/training/segment-4058410353286511411_3980_000_4000_000_with_camera_labels.tfrecord \
-# data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411_cpu_mp \
+# data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411_cpus \
 # --downsample_ratio 0.1 \
 # --first_frame 0 \
 # --last_frame -1 \

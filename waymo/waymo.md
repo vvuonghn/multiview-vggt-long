@@ -23,84 +23,57 @@ After you have the full path, replace `FULL_SEGMENT_FILE.tfrecord` in the comman
 Example command format:
 
 ```bash
-mkdir -p data/waymo_open_dataset_v_1_4_3/training&&gcloud storage cp gs://waymo_open_dataset_v_1_4_3/individual_files/training/FULL_SEGMENT_FILE.tfrecord data/waymo_open_dataset_v_1_4_3/training/
+mkdir -p data/waymo_open_dataset_v_1_4_3/training 
+gcloud storage cp gs://waymo_open_dataset_v_1_4_3/individual_files/training/segment-4058410353286511411_3980_000_4000_000_with_camera_labels.tfrecord data/waymo_open_dataset_v_1_4_3/training/
 ```
 
-Check the file:
+
+
+## 3. Inspect The TFRecord
 
 ```bash
-ls -lh data/waymo_open_dataset_v_1_4_3/training/FULL_SEGMENT_FILE.tfrecord
+conda activate waymo-extract
+
+#single CPU
+python waymo/extract_data.py \
+data/waymo_open_dataset_v_1_4_3/training/segment-4058410353286511411_3980_000_4000_000_with_camera_labels.tfrecord \
+data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411_1cpu --downsample_ratio 0.1 --first_frame 0 --last_frame -1 --use_color
+
+# multi CPUs
+python waymo/extract_data_cpu.py \
+data/waymo_open_dataset_v_1_4_3/training/segment-4058410353286511411_3980_000_4000_000_with_camera_labels.tfrecord \
+data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411 \
+--downsample_ratio 0.1 \
+--first_frame 0 \
+--last_frame -1 \
+--use_color \
+--num_workers 96 \
+--tf_threads 1
+
 ```
 
-## 3. Create A Separate Waymo Extraction Env
 
-Do not install TensorFlow or Waymo Open Dataset packages into the `vggt-long` env. They can downgrade packages such as `numpy`.
 
-Run this only once:
+## 4. Run VGGT-Long On FRONT
 
 ```bash
-conda create -n waymo-extract python=3.10 -y
+python vggt_long.py --image_dir data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411/image/front --config configs/waymo.yaml
+
+bash waymo/run.sh
 ```
 
-```bash
-conda activate waymo-extract&&pip install tensorflow==2.12.0 waymo-open-dataset-tf-2-12-0
+## 5. Validation
+
+```
+python waymo/icp_alignment_acc_comp.py \
+    --source exps/data_waymo_open_dataset_v_1_4_3_extract_segment-4058410353286511411_image_front/2026-06-12-21-35-13/pcd/combined_pcd.ply \
+    --target data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411/points3d.ply \
+    --source-poses exps/data_waymo_open_dataset_v_1_4_3_extract_segment-4058410353286511411_image_front/2026-06-12-21-35-13/camera_poses.txt \
+    --target-poses data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411/cameras.npz \
+    --voxel-size 0.005 --max-distance 100
+
 ```
 
-## 4. Inspect The TFRecord
-
-```bash
-conda activate waymo-extract&&python scripts/inspect_waymo_tfrecord.py --tfrecord data/waymo_open_dataset_v_1_4_3/training/FULL_SEGMENT_FILE.tfrecord --max_frames 1
-```
-
-This shows frame count, available camera views, LiDAR streams, labels, and calibrations.
-
-## 5. Extract All 5 Camera Views
-
-The extraction output layout is:
-
-```text
-data/waymo_open_dataset_v_1_4_3/extract/FULL_SEGMENT_FILE_WITHOUT_TFRECORD/image/front/
-data/waymo_open_dataset_v_1_4_3/extract/FULL_SEGMENT_FILE_WITHOUT_TFRECORD/image/front_left/
-data/waymo_open_dataset_v_1_4_3/extract/FULL_SEGMENT_FILE_WITHOUT_TFRECORD/image/front_right/
-data/waymo_open_dataset_v_1_4_3/extract/FULL_SEGMENT_FILE_WITHOUT_TFRECORD/image/side_left/
-data/waymo_open_dataset_v_1_4_3/extract/FULL_SEGMENT_FILE_WITHOUT_TFRECORD/image/side_right/
-```
-
-Run:
-
-```bash
-conda activate waymo-extract&&python scripts/extract_waymo_images.py --tfrecord data/waymo_open_dataset_v_1_4_3/training/FULL_SEGMENT_FILE.tfrecord --out_dir data/waymo_open_dataset_v_1_4_3/extract
-```
-
-Check FRONT images:
-
-```bash
-ls -lh data/waymo_open_dataset_v_1_4_3/extract/FULL_SEGMENT_FILE_WITHOUT_TFRECORD/image/front | head
-```
-
-## 6. Run VGGT-Long On FRONT
-
-```bash
-conda activate vggt-long&&python vggt_long.py --image_dir data/waymo_open_dataset_v_1_4_3/extract/FULL_SEGMENT_FILE_WITHOUT_TFRECORD/image/front --config configs/waymo.yaml
-```
-
-Outputs are saved under:
-
-```text
-exps/<image_dir_encoded>/<timestamp>/
-```
-
-Important output files:
-
-```text
-camera_poses.txt
-intrinsic.txt
-camera_poses.ply
-pcd/combined_pcd.ply
-sim3_opt_result.png
-```
-
-`sim3_opt_result.png` is only created when loop optimization runs. If no loop pairs are found, the run may still finish and save camera poses and point clouds.
 
 ## 7. Export Top-LiDAR GT Point Cloud
 
