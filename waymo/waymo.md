@@ -42,7 +42,7 @@ data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411_1cpu --downs
 # multi CPUs
 python waymo/extract_data_cpu.py \
 data/waymo_open_dataset_v_1_4_3/training/segment-4058410353286511411_3980_000_4000_000_with_camera_labels.tfrecord \
-data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411 \
+data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411_0.1 \
 --downsample_ratio 0.1 \
 --first_frame 0 \
 --last_frame -1 \
@@ -64,12 +64,14 @@ bash waymo/run.sh
 
 ## 5. Validation
 
-```
+```bash
+
+
 python waymo/icp_alignment_acc_comp.py \
-    --source exps/data_waymo_open_dataset_v_1_4_3_extract_segment-4058410353286511411_image_front/2026-06-12-21-35-13/pcd/combined_pcd.ply \
-    --target data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411/points3d.ply \
-    --source-poses exps/data_waymo_open_dataset_v_1_4_3_extract_segment-4058410353286511411_image_front/2026-06-12-21-35-13/camera_poses.txt \
-    --target-poses data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411/cameras.npz \
+    --source exps/data_waymo_open_dataset_v_1_4_3_extract_segment-4058410353286511411_0.1_image_front/2026-06-12-22-16-53/pcd/combined_pcd.ply \
+    --target data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411_0.1/points3d_front.ply \
+    --source-poses exps/data_waymo_open_dataset_v_1_4_3_extract_segment-4058410353286511411_0.1_image_front/2026-06-12-22-16-53/camera_poses.txt \
+    --target-poses data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411_0.1/cameras_front.npz \
     --voxel-size 0.005 --max-distance 100
 
 ```
