@@ -185,6 +185,7 @@ class VGGT_Long:
                 self.retrieval.save_up_to(frame_id)
 
         else: # DNIO v2
+            
             self.loop_detector.run()
             self.loop_list = self.loop_detector.get_loop_list()
 
@@ -245,9 +246,10 @@ class VGGT_Long:
             self.process_single_chunk(self.chunk_indices[chunk_idx], chunk_idx=chunk_idx)
             torch.cuda.empty_cache()
 
-
+        # import pdb; pdb.set_trace()
         if self.loop_enable:
             print('Loop SIM(3) estimating...')
+            
             loop_results = process_loop_list(self.chunk_indices,
                                              self.loop_list,
                                              half_window = int(self.config['Model']['loop_chunk_size'] / 2))
@@ -265,7 +267,7 @@ class VGGT_Long:
         del self.model # Save GPU Memory
         torch.cuda.empty_cache()
 
-        # import pdb; pdb.set_trace()
+        
         print("Aligning all the chunks...")
         for chunk_idx in range(len(self.chunk_indices)-1):
 
@@ -320,7 +322,7 @@ class VGGT_Long:
                 chunk_data_a = np.load(os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx_a}.npy"), allow_pickle=True).item()
                 
                 point_map_a = chunk_data_a['world_points'][chunk_a_rela_begin:chunk_a_rela_end]
-                conf_a = chunk_data_a['world_points_conf'][chunk_a_rela_begin:chunk_a_rela_end]
+                confgia_a = chunk_data_a['world_points_conf'][chunk_a_rela_begin:chunk_a_rela_end]
 
                 if self.config['Model']['Pointcloud_Save'].get('use_conf_filter', True):
                     conf_threshold = min(np.median(conf_a), np.median(conf_loop)) * 0.1
@@ -394,7 +396,7 @@ class VGGT_Long:
                 return poses[:, 0], poses[:, 1], poses[:, 2]
             
             x0, _, y0 = extract_xyz(input_abs_poses)
-            x1, _, y1 = extract_xyz(optimized_abs_poses)
+            x1, _, y1 = extract_xyz(à)
 
             # Visual in png format
             plt.figure(figsize=(8, 6))

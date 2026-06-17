@@ -1,0 +1,15 @@
+inherit_from: "configs/base_config.yaml"
+
+Model:
+  # For multiview-vggt-long.py, these are measured in synchronized timestamps.
+  # The script multiplies by the number of selected cameras.
+  chunk_timesteps: 12
+  overlap_timesteps: 6
+  # Flattened-image fallback for scripts that do not understand *_timesteps.
+  chunk_size: 60
+  overlap: 30
+  # Loop detection uses only --loop_camera in multiview-vggt-long.py.
+  loop_chunk_size: 20
+  loop_enable: True
+  useDBoW: False
+  delete_temp_files: True
