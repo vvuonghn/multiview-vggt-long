@@ -661,6 +661,8 @@ if __name__ == '__main__':
                         help='Image path')
     parser.add_argument('--config', type=str, required=False, default='./configs/base_config.yaml',
                         help='config path')
+    parser.add_argument('--save_root', type=str, required=False, default=None,
+                        help='Root directory for timestamped experiment outputs')
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -670,9 +672,14 @@ if __name__ == '__main__':
     current_datetime = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
     exp_dir = './exps'
 
-    save_dir = os.path.join(
-            exp_dir, image_dir.replace("/", "_"), current_datetime
-        )
+    norm_parts = os.path.normpath(image_dir).split(os.sep)
+    if args.save_root is not None:
+        save_root = args.save_root
+    elif len(norm_parts) >= 4 and norm_parts[-4] == "data" and norm_parts[-1] == "image":
+        save_root = os.path.join(exp_dir, norm_parts[-3], norm_parts[-2])
+    else:
+        save_root = os.path.join(exp_dir, image_dir.replace("/", "_"))
+    save_dir = os.path.join(save_root, current_datetime)
     
     # save_dir = os.path.join(
     #     exp_dir, path[-3] + "_" + path[-2] + "_" + path[-1], current_datetime

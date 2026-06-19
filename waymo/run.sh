@@ -12,7 +12,15 @@ python multiview-vggt-long.py \
 --image_dir data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411_1.0/image_sampleby5 \
 --config configs/multiview-waymo.yaml
 
-python scripts/export_TALO.py --input_dir /home/vuongho/workplace/multiview-vggt-long/exps/data_waymo_open_dataset_v_1_4_3_extract_segment-4058410353286511411_1.0_image_sampleby5/2026-06-17-03-35-20 --output_dir /home/vuongho/workplace/multiview-vggt-long/exps/TALO/data_waymo_open_dataset_v_1_4_3_extract_segment-4058410353286511411_1.0_image_sampleby5-tps/2026-06-17-02-40-21
+
+python vggt-long-multiview.py \
+  --image_dir data/waymo/183829460855609442/image \
+  --config configs/multiview-waymo.yaml \
+  --camera_order FRONT_LEFT,FRONT,FRONT_RIGHT,SIDE_LEFT,SIDE_RIGHT \
+  --loop_camera FRONT \
+  --traj_camera FRONT
+
+python scripts/export_TALO.py --input_dir /home/vuongho/workplace/multiview-vggt-long/exps/data_waymo_4058410353286511411_image/2026-06-18-03-42-43 --output_dir /home/vuongho/workplace/multiview-vggt-long/exps/TALO/data_waymo_open_dataset_v_1_4_3_extract_segment-4058410353286511411_1.0_image_sampleby5-tps/2026-06-17-02-40-21
 
 
 python eval_vis_pcd_traj.py \

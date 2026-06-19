@@ -45,7 +45,11 @@ from loop_utils.config_utils import load_config
 from pathlib import Path
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".JPG", ".JPEG", ".PNG")
-DEFAULT_CAMERA_ORDER = ("front_left", "front", "front_right", "side_right", "side_left")
+DEFAULT_CAMERA_ORDER = ("FRONT_LEFT", "FRONT", "FRONT_RIGHT", "SIDE_LEFT", "SIDE_RIGHT")
+
+
+def _camera_key(camera_name):
+    return camera_name.lower()
 
 
 def _image_files_in_dir(image_dir):
@@ -61,6 +65,20 @@ def _parse_camera_order(camera_order):
     if isinstance(camera_order, str):
         return [cam.strip() for cam in camera_order.split(",") if cam.strip()]
     return list(camera_order)
+
+
+def _find_camera_dir(image_dir, camera_name):
+    exact_path = os.path.join(image_dir, camera_name)
+    if os.path.isdir(exact_path):
+        return camera_name, exact_path
+
+    target_key = _camera_key(camera_name)
+    for entry in sorted(os.listdir(image_dir)):
+        entry_path = os.path.join(image_dir, entry)
+        if os.path.isdir(entry_path) and _camera_key(entry) == target_key:
+            return entry, entry_path
+
+    return None, None
 
 
 def remove_duplicates(data_list):
@@ -114,7 +132,7 @@ class LongSeqResult:
         self.all_camera_intrinsics = [] 
 
 class VGGT_Long:
-    def __init__(self, image_dir, save_dir, config, camera_order=None, loop_camera="front"):
+    def __init__(self, image_dir, save_dir, config, camera_order=None, loop_camera="FRONT", traj_camera="FRONT"):
         self.config = config
 
         self.chunk_size = self.config['Model']['chunk_size']
@@ -132,6 +150,7 @@ class VGGT_Long:
         self.active_camera_order = []
         self.camera_order = _parse_camera_order(camera_order)
         self.loop_camera = loop_camera
+        self.traj_camera = traj_camera
         self.loop_index_to_global = []
         self.loop_detection_dir = None
         self.output_dir = save_dir
@@ -219,30 +238,36 @@ class VGGT_Long:
     def load_image_list(self):
         flat_images = _image_files_in_dir(self.img_dir)
         if flat_images:
-            self.is_multiview = False
-            self.active_camera_order = []
-            self.img_list = flat_images
-            self.img_meta = [
-                {"time_idx": idx, "camera": None, "stem": Path(path).stem}
-                for idx, path in enumerate(self.img_list)
-            ]
-            print(f"Found {len(self.img_list)} images")
-            return
+            raise ValueError(
+                "[MULTIVIEW ERROR] vggt-long-multiview.py expects a parent image_dir "
+                "containing one subdirectory per camera, not a flat image folder."
+            )
 
         camera_to_images = {}
+        requested_to_actual = {}
         for camera_name in self.camera_order:
-            camera_dir = os.path.join(self.img_dir, camera_name)
-            if not os.path.isdir(camera_dir):
+            actual_name, camera_dir = _find_camera_dir(self.img_dir, camera_name)
+            if camera_dir is None:
                 continue
 
             image_paths = _image_files_in_dir(camera_dir)
             if image_paths:
-                camera_to_images[camera_name] = {Path(path).stem: path for path in image_paths}
+                camera_to_images[actual_name] = {Path(path).stem: path for path in image_paths}
+                requested_to_actual[camera_name] = actual_name
 
         if not camera_to_images:
             raise ValueError(f"[DIR EMPTY] No images found in {self.img_dir}!")
 
-        self.active_camera_order = [cam for cam in self.camera_order if cam in camera_to_images]
+        missing_cameras = [cam for cam in self.camera_order if cam not in requested_to_actual]
+        if missing_cameras:
+            raise ValueError(f"[MULTIVIEW ERROR] Missing camera folders under {self.img_dir}: {missing_cameras}")
+
+        self.active_camera_order = [requested_to_actual[cam] for cam in self.camera_order]
+        if len(self.active_camera_order) != 5:
+            raise ValueError(
+                f"[MULTIVIEW ERROR] Expected exactly 5 cameras, got {len(self.active_camera_order)}: "
+                f"{self.active_camera_order}"
+            )
         common_stems = None
         for paths_by_stem in camera_to_images.values():
             stems = set(paths_by_stem.keys())
@@ -276,11 +301,11 @@ class VGGT_Long:
         if not self.is_multiview:
             return self.img_list, list(range(len(self.img_list)))
 
-        loop_camera = self.loop_camera
-        if loop_camera not in self.active_camera_order:
-            fallback = "front" if "front" in self.active_camera_order else self.active_camera_order[0]
+        loop_camera = self._resolve_active_camera(self.loop_camera)
+        if loop_camera is None:
+            fallback = self._resolve_active_camera("FRONT") or self.active_camera_order[0]
             print(
-                f"[MULTIVIEW WARNING] loop camera '{loop_camera}' was not found; "
+                f"[MULTIVIEW WARNING] loop camera '{self.loop_camera}' was not found; "
                 f"using '{fallback}' instead."
             )
             loop_camera = fallback
@@ -298,6 +323,13 @@ class VGGT_Long:
 
         self.loop_index_to_global = loop_index_to_global
         return loop_paths, loop_index_to_global
+
+    def _resolve_active_camera(self, camera_name):
+        target_key = _camera_key(camera_name)
+        for active_camera in self.active_camera_order:
+            if _camera_key(active_camera) == target_key:
+                return active_camera
+        return None
 
     def _prepare_loop_detection_dir(self, loop_paths):
         loop_dir = os.path.join(self.output_dir, "_tmp_loop_images")
@@ -619,58 +651,39 @@ class VGGT_Long:
 
         print('Apply alignment')
         self.sim3_list = accumulate_sim3_transforms(self.sim3_list)
+
+        def save_chunk_pointcloud(chunk_data, chunk_number):
+            points = chunk_data['world_points'].reshape(-1, 3)
+            colors = (chunk_data['images'].transpose(0, 2, 3, 1).reshape(-1, 3) * 255).astype(np.uint8)
+            confs = chunk_data['world_points_conf'].reshape(-1)
+            ply_path = os.path.join(self.pcd_dir, f'{chunk_number}_pcd.ply')
+            save_confident_pointcloud_batch(
+                points=points,
+                colors=colors,
+                confs=confs,
+                output_path=ply_path,
+                conf_threshold=(np.mean(confs) * self.config['Model']['Pointcloud_Save']['conf_threshold_coef']
+                    if self.config['Model']['Pointcloud_Save'].get('use_conf_filter', True) else -1.0),
+                sample_ratio=self.config['Model']['Pointcloud_Save']['sample_ratio']
+            )
+
+        chunk_data_first = np.load(os.path.join(self.result_unaligned_dir, "chunk_0.npy"),
+                                      allow_pickle=True).item()
+        np.save(os.path.join(self.result_aligned_dir, "chunk_0.npy"), chunk_data_first)
+        save_chunk_pointcloud(chunk_data_first, 0)
+
         for chunk_idx in range(len(self.chunk_indices) - 1):
             print(f'Applying {chunk_idx + 1} -> {chunk_idx} (Total {len(self.chunk_indices) - 1})')
             s, R, t = self.sim3_list[chunk_idx]
-
 
             chunk_data = np.load(os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx + 1}.npy"),
                                      allow_pickle=True).item()
 
             chunk_data['world_points'] = apply_sim3_direct(chunk_data['world_points'], s, R, t)
 
-
             aligned_path = os.path.join(self.result_aligned_dir, f"chunk_{chunk_idx + 1}.npy")
             np.save(aligned_path, chunk_data)
-
-            if chunk_idx == 0:
-
-                chunk_data_first = np.load(os.path.join(self.result_unaligned_dir, f"chunk_0.npy"),
-                                               allow_pickle=True).item()
-
-                np.save(os.path.join(self.result_aligned_dir, "chunk_0.npy"), chunk_data_first)
-
-                points_first = chunk_data_first['world_points'].reshape(-1, 3)
-                colors_first = (chunk_data_first['images'].transpose(0, 2, 3, 1).reshape(-1, 3) * 255).astype(np.uint8)
-                confs_first = chunk_data_first['world_points_conf'].reshape(-1)
-                ply_path_first = os.path.join(self.pcd_dir, f'0_pcd.ply')
-                save_confident_pointcloud_batch(
-                    points=points_first,  # shape: (H, W, 3)
-                    colors=colors_first,  # shape: (H, W, 3)
-                    confs=confs_first,  # shape: (H, W)
-                    output_path=ply_path_first,
-                    conf_threshold=(np.mean(confs_first) * self.config['Model']['Pointcloud_Save']['conf_threshold_coef']
-                        if self.config['Model']['Pointcloud_Save'].get('use_conf_filter', True) else -1.0),
-                    sample_ratio=self.config['Model']['Pointcloud_Save']['sample_ratio']
-                )
-
-
-            aligned_chunk_data = np.load(os.path.join(self.result_aligned_dir, f"chunk_{chunk_idx+1}.npy"),
-                                             allow_pickle=True).item() if chunk_idx > 0 else chunk_data_first
-
-            points = aligned_chunk_data['world_points'].reshape(-1, 3)
-            colors = (aligned_chunk_data['images'].transpose(0, 2, 3, 1).reshape(-1, 3) * 255).astype(np.uint8)
-            confs = aligned_chunk_data['world_points_conf'].reshape(-1)
-            ply_path = os.path.join(self.pcd_dir, f'{chunk_idx + 1}_pcd.ply')
-            save_confident_pointcloud_batch(
-                points=points,  # shape: (H, W, 3)
-                colors=colors,  # shape: (H, W, 3)
-                confs=confs,  # shape: (H, W)
-                output_path=ply_path,
-                conf_threshold=(np.mean(confs) * self.config['Model']['Pointcloud_Save']['conf_threshold_coef']
-                    if self.config['Model']['Pointcloud_Save'].get('use_conf_filter', True) else -1.0),
-                sample_ratio=self.config['Model']['Pointcloud_Save']['sample_ratio']
-            )
+            save_chunk_pointcloud(chunk_data, chunk_idx + 1)
 
         self.save_camera_poses()
         
@@ -750,30 +763,64 @@ class VGGT_Long:
                 if chunk_intrinsics is not None:
                     all_intrinsics[idx] = chunk_intrinsics[i]
 
-        poses_path = os.path.join(self.output_dir, 'camera_poses.txt')
-        with open(poses_path, 'w') as f:
+        all_poses_path = os.path.join(self.output_dir, 'camera_poses_all_views.txt')
+        with open(all_poses_path, 'w') as f:
             for pose in all_poses:
                 flat_pose = pose.flatten()
                 f.write(' '.join([str(x) for x in flat_pose]) + '\n')
+        print(f"All camera poses saved to {all_poses_path}")
 
-        print(f"Camera poses saved to {poses_path}")
         if all_intrinsics[0] is not None:
-            intrinsics_path = os.path.join(self.output_dir, 'intrinsic.txt')
-            with open(intrinsics_path, 'w') as f:
+            all_intrinsics_path = os.path.join(self.output_dir, 'intrinsic_all_views.txt')
+            with open(all_intrinsics_path, 'w') as f:
                 for intrinsic in all_intrinsics:
                     fx = intrinsic[0, 0]
                     fy = intrinsic[1, 1]
                     cx = intrinsic[0, 2]
                     cy = intrinsic[1, 2]
                     f.write(f'{fx} {fy} {cx} {cy}\n')
-            print(f"Camera intrinsics saved to {intrinsics_path}")
+            print(f"All camera intrinsics saved to {all_intrinsics_path}")
+
+        traj_camera = self._resolve_active_camera(self.traj_camera)
+        if traj_camera is None:
+            raise ValueError(
+                f"[MULTIVIEW ERROR] trajectory camera '{self.traj_camera}' was not found in "
+                f"{self.active_camera_order}"
+            )
+
+        traj_indices = [
+            idx for idx, meta in enumerate(self.img_meta)
+            if meta["camera"] == traj_camera
+        ]
+        traj_poses = [all_poses[idx] for idx in traj_indices]
+        traj_intrinsics = [all_intrinsics[idx] for idx in traj_indices]
+        if any(pose is None for pose in traj_poses):
+            raise RuntimeError(f"Missing aligned pose for trajectory camera '{traj_camera}'")
+
+        poses_path = os.path.join(self.output_dir, 'camera_poses.txt')
+        with open(poses_path, 'w') as f:
+            for pose in traj_poses:
+                flat_pose = pose.flatten()
+                f.write(' '.join([str(x) for x in flat_pose]) + '\n')
+        print(f"Trajectory poses for camera '{traj_camera}' saved to {poses_path}")
+
+        if traj_intrinsics and traj_intrinsics[0] is not None:
+            intrinsics_path = os.path.join(self.output_dir, 'intrinsic.txt')
+            with open(intrinsics_path, 'w') as f:
+                for intrinsic in traj_intrinsics:
+                    fx = intrinsic[0, 0]
+                    fy = intrinsic[1, 1]
+                    cx = intrinsic[0, 2]
+                    cy = intrinsic[1, 2]
+                    f.write(f'{fx} {fy} {cx} {cy}\n')
+            print(f"Trajectory intrinsics for camera '{traj_camera}' saved to {intrinsics_path}")
 
         ply_path = os.path.join(self.output_dir, 'camera_poses.ply')
         with open(ply_path, 'w') as f:
             # Write PLY header
             f.write('ply\n')
             f.write('format ascii 1.0\n')
-            f.write(f'element vertex {len(all_poses)}\n')
+            f.write(f'element vertex {len(traj_poses)}\n')
             f.write('property float x\n')
             f.write('property float y\n')
             f.write('property float z\n')
@@ -783,11 +830,11 @@ class VGGT_Long:
             f.write('end_header\n')
 
             color = chunk_colors[0]
-            for pose in all_poses:
+            for pose in traj_poses:
                 position = pose[:3, 3]
                 f.write(f'{position[0]} {position[1]} {position[2]} {color[0]} {color[1]} {color[2]}\n')
 
-        print(f"Camera poses visualization saved to {ply_path}")
+        print(f"Trajectory visualization for camera '{traj_camera}' saved to {ply_path}")
 
     def close(self):
         '''
@@ -860,16 +907,18 @@ def copy_file(src_path, dst_dir):
 
 if __name__ == '__main__':
 
-    parser = argparse.ArgumentParser(description='VGGT-Long')
+    parser = argparse.ArgumentParser(description='VGGT-Long multiview. Reconstructs 5 views and writes FRONT-only trajectory.')
     parser.add_argument('--image_dir', type=str, required=True,
-                        help='Image path')
+                        help='Parent image path containing 5 camera subfolders')
     parser.add_argument('--config', type=str, required=False, default='./configs/base_config.yaml',
                         help='config path')
     parser.add_argument('--camera_order', type=str, required=False,
                         default=','.join(DEFAULT_CAMERA_ORDER),
                         help='Comma-separated camera folder order for multiview input')
-    parser.add_argument('--loop_camera', type=str, required=False, default='front',
+    parser.add_argument('--loop_camera', type=str, required=False, default='FRONT',
                         help='Camera folder name used for loop closure detection in multiview input')
+    parser.add_argument('--traj_camera', type=str, required=False, default='FRONT',
+                        help='Camera folder name whose poses are written to camera_poses.txt')
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -901,6 +950,7 @@ if __name__ == '__main__':
         config,
         camera_order=args.camera_order,
         loop_camera=args.loop_camera,
+        traj_camera=args.traj_camera,
     )
     vggt_long.run()
     vggt_long.close()

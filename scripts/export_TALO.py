@@ -16,8 +16,8 @@ Written output directory:
     tps_fitted_points.npz     # contains "world_points_tps" and "colors"
 
 TALO's current trajectory eval uses only the first Waymo camera folder, FRONT.
-Point-cloud eval reads tps_fitted_points.npz when the prediction path contains
-"tps", so use an output directory name such as "MVVGGTLong-tps-format".
+Point-cloud eval reads tps_fitted_points.npz when it exists in the prediction
+directory.
 """
 
 from __future__ import annotations
@@ -146,7 +146,7 @@ def parse_args() -> argparse.Namespace:
         "--output_dir",
         required=True,
         type=Path,
-        help='directory to write TALO eval files; include "tps" in the name for current TALO eval',
+        help="directory to write eval files",
     )
     parser.add_argument(
         "--camera_order",
@@ -196,9 +196,6 @@ def main() -> None:
     print(f"Wrote TALO eval directory: {output_dir}")
     print(f"Pose timesteps: {timesteps}")
     print(f"Point count: {point_count}")
-    if "tps" not in str(output_dir).lower():
-        print('Warning: TALO eval currently checks for "tps" in --pred before reading tps_fitted_points.npz.')
-
 
 if __name__ == "__main__":
     main()

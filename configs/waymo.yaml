@@ -4,6 +4,6 @@ Model:
   chunk_size: 30 #60
   overlap: 15 #30
   loop_chunk_size: 10 #20
-  loop_enable: True
+  loop_enable: False
   useDBoW: False
   delete_temp_files: True
