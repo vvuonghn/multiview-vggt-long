@@ -2,7 +2,7 @@
 set -e
 
 # Edit these paths on the server if needed.
-REPO_ROOT="/home/vuongho/workplace/multiview-vggt-long"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GCS_ROOT="gs://waymo_open_dataset_v_1_4_3/individual_files"
 DOWNLOAD_DIR="${REPO_ROOT}/data/waymo_open_dataset_v_1_4_3/training"
 OUTPUT_DIR="${REPO_ROOT}/data/waymo"
