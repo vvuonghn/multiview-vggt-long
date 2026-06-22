@@ -708,8 +708,8 @@ def _save_scene_gt_points_and_ply(target_dir, scene_name):
         if len(xyz_world) == 0:
             continue
 
-        point_rgb_sum = np.zeros((len(xyz_world), 3), dtype=np.uint8)
-        point_count = np.zeros(len(xyz_world), dtype=np.uint8)
+        point_rgb_sum = np.zeros((len(xyz_world), 3), dtype=np.float32)
+        point_count = np.zeros(len(xyz_world), dtype=np.uint16)
 
         for cam, intrinsic in intrinsic_by_cam.items():
             image_path = join(scene_dir, "image", cam, f"{frame_name}.jpg")

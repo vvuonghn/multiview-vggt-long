@@ -94,7 +94,7 @@ def load_and_preprocess_images_square(image_path_list, target_size=1024):
     return images, original_coords
 
 
-def load_and_preprocess_images(image_path_list, mode="crop"):
+def load_and_preprocess_images(image_path_list, mode="crop", pad_to_largest_canvas=False, canvas_size=None):
     """
     A quick start function to load and preprocess images for model input.
     This assumes the images should have the same shape for easier batching, but our model can also work well with different shapes.
@@ -134,6 +134,19 @@ def load_and_preprocess_images(image_path_list, mode="crop"):
     to_tensor = TF.ToTensor()
     target_size = 518
 
+    if pad_to_largest_canvas:
+        if canvas_size is not None:
+            canvas_size = tuple(int(v) for v in canvas_size)
+        else:
+            sizes = []
+            for image_path in image_path_list:
+                with Image.open(image_path) as img:
+                    sizes.append(img.size)
+            canvas_size = (
+                max(width for width, _ in sizes),
+                max(height for _, height in sizes),
+            )
+
     # First process all images and collect their shapes
     for image_path in image_path_list:
         # Open image
@@ -148,6 +161,19 @@ def load_and_preprocess_images(image_path_list, mode="crop"):
 
         # Now convert to "RGB" (this step assigns white for transparent areas)
         img = img.convert("RGB")
+
+        if canvas_size is not None and img.size != canvas_size:
+            canvas_width, canvas_height = canvas_size
+            width, height = img.size
+            if width > canvas_width or height > canvas_height:
+                raise ValueError(
+                    f"Configured canvas_size={canvas_size} is smaller than image {image_path} size={img.size}"
+                )
+            pad_left = (canvas_width - width) // 2
+            pad_top = (canvas_height - height) // 2
+            canvas = Image.new("RGB", canvas_size, (255, 255, 255))
+            canvas.paste(img, (pad_left, pad_top))
+            img = canvas
 
         width, height = img.size
 

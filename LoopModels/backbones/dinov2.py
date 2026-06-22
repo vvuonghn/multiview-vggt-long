@@ -33,7 +33,7 @@ class DINOv2(nn.Module):
         # self.model = torch.hub.load('facebookresearch/dinov2', model_name)
         # self.model = torch.hub.load('facebookresearch/dinov2', model_name, pretrained=False)
         self.model = torch.hub.load('./LoopModels/dinov2', model_name, source='local', pretrained=False)
-        self.model.load_state_dict(torch.load(vggt_long_config['Weights']['DNIO']))
+        self.model.load_state_dict(torch.load(vggt_long_config['Weights']['DNIO'], weights_only=True))
         self.num_channels = DINOV2_ARCHS[model_name]
         self.num_trainable_blocks = num_trainable_blocks
         self.norm_layer = norm_layer

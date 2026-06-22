@@ -5,6 +5,8 @@ import os
 import glob
 import shutil
 import threading
+import time
+import warnings
 import torch
 from tqdm.auto import tqdm
 import cv2
@@ -23,10 +25,13 @@ try:
 except ImportError:
     print("onnxruntime not found. Sky segmentation may not work.")
 
+warnings.filterwarnings("ignore", message=r"xFormers is available.*", category=UserWarning)
+
 from LoopModels.LoopModel import LoopDetector
 from LoopModelDBoW.retrieval.retrieval_dbow import RetrievalDBOW
 
 from base_models.base_model import VGGTAdapter,Pi3Adapter,MapAnythingAdapter
+from loop_utils.visual_util import segment_sky, download_file_from_url
 
 import numpy as np
 
@@ -45,7 +50,7 @@ from loop_utils.config_utils import load_config
 from pathlib import Path
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".JPG", ".JPEG", ".PNG")
-DEFAULT_CAMERA_ORDER = ("FRONT_LEFT", "FRONT", "FRONT_RIGHT", "SIDE_LEFT", "SIDE_RIGHT")
+DEFAULT_CAMERA_ORDER = ("FRONT", "FRONT_LEFT", "FRONT_RIGHT", "SIDE_LEFT", "SIDE_RIGHT")
 
 
 def _camera_key(camera_name):
@@ -79,6 +84,109 @@ def _find_camera_dir(image_dir, camera_name):
             return entry, entry_path
 
     return None, None
+
+
+def _preprocess_boolean_mask(mask, final_hw, target_size=518):
+    """Apply VGGT crop-mode geometry to a boolean mask."""
+    height, width = mask.shape[:2]
+    new_width = target_size
+    new_height = round(height * (new_width / width) / 14) * 14
+    mask = cv2.resize(mask.astype(np.uint8), (new_width, new_height), interpolation=cv2.INTER_NEAREST).astype(bool)
+
+    if new_height > target_size:
+        start_y = (new_height - target_size) // 2
+        mask = mask[start_y:start_y + target_size, :]
+
+    final_h, final_w = final_hw
+    pad_h = final_h - mask.shape[0]
+    pad_w = final_w - mask.shape[1]
+    if pad_h < 0 or pad_w < 0:
+        return cv2.resize(mask.astype(np.uint8), (final_w, final_h), interpolation=cv2.INTER_NEAREST).astype(bool)
+
+    pad_top = pad_h // 2
+    pad_bottom = pad_h - pad_top
+    pad_left = pad_w // 2
+    pad_right = pad_w - pad_left
+    return np.pad(mask, ((pad_top, pad_bottom), (pad_left, pad_right)), constant_values=False)
+
+
+def _get_largest_canvas_size(image_paths):
+    sizes = []
+    for image_path in image_paths:
+        with Image.open(image_path) as img:
+            sizes.append(img.size)
+    max_width = max(width for width, _ in sizes)
+    max_height = max(height for _, height in sizes)
+    return max_width, max_height
+
+
+def _preprocess_pad_to_largest_valid_masks(image_paths, final_hw, canvas_size=None, target_size=518):
+    """Pad images to the largest original canvas, then return non-padding masks after VGGT preprocess."""
+    if canvas_size is None:
+        canvas_size = _get_largest_canvas_size(image_paths)
+    canvas_width, canvas_height = canvas_size
+    valid_masks = []
+    for image_path in image_paths:
+        with Image.open(image_path) as img:
+            width, height = img.size
+        pad_left = (canvas_width - width) // 2
+        pad_top = (canvas_height - height) // 2
+        valid = np.zeros((canvas_height, canvas_width), dtype=bool)
+        valid[pad_top:pad_top + height, pad_left:pad_left + width] = True
+        valid_masks.append(_preprocess_boolean_mask(valid, final_hw, target_size=target_size))
+    return np.stack(valid_masks, axis=0)
+
+
+def _default_sky_mask_path(image_path):
+    path = Path(image_path)
+    scene_dir = path.parents[2]
+    camera_name = path.parent.name
+    return scene_dir / "sky_masks" / camera_name / f"{path.stem}.png"
+
+
+def _find_sky_mask_path(image_path):
+    path = Path(image_path)
+    try:
+        scene_dir = path.parents[2]
+        camera_name = path.parent.name
+    except IndexError:
+        return None
+
+    for ext in (".png", ".jpg", ".jpeg", ".PNG", ".JPG", ".JPEG"):
+        mask_path = scene_dir / "sky_masks" / camera_name / f"{path.stem}{ext}"
+        if mask_path.exists():
+            return mask_path
+    return None
+
+
+def _load_or_create_sky_mask(image_path, onnx_session):
+    mask_path = _find_sky_mask_path(image_path)
+    if mask_path is not None:
+        mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
+        if mask is not None:
+            return mask
+
+    if onnx_session is None:
+        return None
+
+    mask_path = _default_sky_mask_path(image_path)
+    os.makedirs(mask_path.parent, exist_ok=True)
+    return segment_sky(image_path, onnx_session, str(mask_path))
+
+
+def _preprocess_sky_mask_on_largest_canvas(image_path, canvas_size, final_hw, onnx_session=None, target_size=518):
+    """Return True for non-sky pixels after pad-to-largest-canvas and VGGT preprocess."""
+    mask = _load_or_create_sky_mask(image_path, onnx_session)
+    if mask is None:
+        return np.ones(final_hw, dtype=bool)
+
+    canvas_width, canvas_height = canvas_size
+    height, width = mask.shape[:2]
+    pad_left = (canvas_width - width) // 2
+    pad_top = (canvas_height - height) // 2
+    canvas = np.zeros((canvas_height, canvas_width), dtype=np.uint8)
+    canvas[pad_top:pad_top + height, pad_left:pad_left + width] = mask
+    return _preprocess_boolean_mask(canvas > 0, final_hw, target_size=target_size)
 
 
 def remove_duplicates(data_list):
@@ -132,15 +240,17 @@ class LongSeqResult:
         self.all_camera_intrinsics = [] 
 
 class VGGT_Long:
-    def __init__(self, image_dir, save_dir, config, camera_order=None, loop_camera="FRONT", traj_camera="FRONT"):
+    def __init__(self, image_dir, save_dir, config, camera_order=None, loop_camera="FRONT", traj_camera="FRONT", use_sky_mask=True):
         self.config = config
 
         self.chunk_size = self.config['Model']['chunk_size']
         self.overlap = self.config['Model']['overlap']
+        self.chunk_alignment = self.overlap
         self.seed = 42
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
-        self.sky_mask = False
+        self.use_sky_mask = use_sky_mask
+        self.skyseg_session = None
         self.useDBoW = self.config['Model']['useDBoW']
 
         self.img_dir = image_dir
@@ -159,10 +269,12 @@ class VGGT_Long:
         self.result_aligned_dir = os.path.join(save_dir, '_tmp_results_aligned')
         self.result_loop_dir = os.path.join(save_dir, '_tmp_results_loop')
         self.pcd_dir = os.path.join(save_dir, 'pcd')
+        self.pcd_unaligned_dir = os.path.join(save_dir, 'pcd_unaligned')
         os.makedirs(self.result_unaligned_dir, exist_ok=True)
         os.makedirs(self.result_aligned_dir, exist_ok=True)
         os.makedirs(self.result_loop_dir, exist_ok=True)
         os.makedirs(self.pcd_dir, exist_ok=True)
+        os.makedirs(self.pcd_unaligned_dir, exist_ok=True)
         
         self.all_camera_poses = []
         self.all_camera_intrinsics = [] 
@@ -178,8 +290,6 @@ class VGGT_Long:
         else:
             raise ValueError(f"Unsupported model: {self.config['Weights']['model']}. ")
 
-        self.skyseg_session = None
-        
         self.chunk_indices = None # [(begin_idx, end_idx), ...]
 
         self.loop_list = [] # e.g. [(1584, 139), ...]
@@ -212,27 +322,43 @@ class VGGT_Long:
         num_cameras = len(self.active_camera_order)
         chunk_timesteps = model_config.get("chunk_timesteps")
         overlap_timesteps = model_config.get("overlap_timesteps")
+        chunk_alignment_timesteps = model_config.get("chunk_alignment_timesteps")
 
         if chunk_timesteps is not None:
             self.chunk_size = int(chunk_timesteps) * num_cameras
         if overlap_timesteps is not None:
             self.overlap = int(overlap_timesteps) * num_cameras
+        if chunk_alignment_timesteps is not None:
+            self.chunk_alignment = int(chunk_alignment_timesteps) * num_cameras
+        else:
+            self.chunk_alignment = int(model_config.get("chunk_alignment", self.overlap))
 
         if self.overlap % num_cameras != 0:
             print(
                 f"[MULTIVIEW WARNING] overlap={self.overlap} is not divisible by "
                 f"{num_cameras} cameras; chunk overlap may split a timestep."
             )
+        if self.chunk_alignment % num_cameras != 0:
+            print(
+                f"[MULTIVIEW WARNING] chunk_alignment={self.chunk_alignment} is not divisible by "
+                f"{num_cameras} cameras; alignment may split a timestep."
+            )
         if self.chunk_size % num_cameras != 0:
             print(
                 f"[MULTIVIEW WARNING] chunk_size={self.chunk_size} is not divisible by "
                 f"{num_cameras} cameras; chunks may split a timestep."
             )
+        if self.chunk_alignment > self.overlap:
+            raise ValueError(
+                f"[SETTING ERROR] chunk_alignment ({self.chunk_alignment}) must be less than or "
+                f"equal to overlap ({self.overlap})"
+            )
 
         print(
             f"Multiview chunk settings: chunk_size={self.chunk_size} images "
             f"({self.chunk_size / num_cameras:g} timestamps), overlap={self.overlap} images "
-            f"({self.overlap / num_cameras:g} timestamps)"
+            f"({self.overlap / num_cameras:g} timestamps), chunk_alignment={self.chunk_alignment} images "
+            f"({self.chunk_alignment / num_cameras:g} timestamps)"
         )
 
     def load_image_list(self):
@@ -296,6 +422,75 @@ class VGGT_Long:
         if skipped_count > 0:
             print(f"Skipped {skipped_count} images without a complete timestamp across selected cameras")
         self.apply_multiview_chunk_settings()
+
+    def save_multiview_frame_manifest(self):
+        if not self.is_multiview or self.chunk_indices is None:
+            return
+
+        manifest_path = os.path.join(self.output_dir, "multiview_frame_manifest.csv")
+        with open(manifest_path, "w") as f:
+            f.write("pcd_file,chunk_idx,time_idx,stem,image_names_ordered\n")
+            num_cameras = len(self.active_camera_order)
+            for chunk_idx, (start_idx, end_idx) in enumerate(self.chunk_indices):
+                pcd_file = f"{chunk_idx}_pcd.ply"
+                for group_start in range(start_idx, end_idx, num_cameras):
+                    group_end = min(group_start + num_cameras, end_idx)
+                    group_meta = self.img_meta[group_start:group_end]
+                    group_paths = self.img_list[group_start:group_end]
+                    if not group_meta:
+                        continue
+
+                    time_idx = group_meta[0]["time_idx"]
+                    stem = group_meta[0]["stem"]
+                    image_names = [
+                        f"{meta['camera']}/{Path(path).name}"
+                        for path, meta in zip(group_paths, group_meta)
+                    ]
+                    f.write(
+                        f"{pcd_file},{chunk_idx},{time_idx},{stem},{'|'.join(image_names)}\n"
+                    )
+        print(f"Multiview frame manifest saved to {manifest_path}")
+
+    def save_chunk_manifest(self):
+        if not self.is_multiview or self.chunk_indices is None:
+            return
+
+        manifest_path = os.path.join(self.output_dir, "chunk_manifest.txt")
+        with open(manifest_path, "w") as f:
+            f.write(f"camera_order: {','.join(self.active_camera_order)}\n")
+            f.write(f"chunk_size_images: {self.chunk_size}\n")
+            f.write(f"overlap_images: {self.overlap}\n")
+            f.write(f"chunk_alignment_images: {self.chunk_alignment}\n")
+            f.write(f"num_cameras: {len(self.active_camera_order)}\n\n")
+            for chunk_idx, (start_idx, end_idx) in enumerate(self.chunk_indices):
+                first_meta = self.img_meta[start_idx]
+                last_meta = self.img_meta[end_idx - 1]
+                f.write(
+                    f"chunk {chunk_idx}: image_idx=[{start_idx},{end_idx}) "
+                    f"time_idx=[{first_meta['time_idx']},{last_meta['time_idx']}] "
+                    f"stem=[{first_meta['stem']},{last_meta['stem']}]\n"
+                )
+                f.write(
+                    f"  first: {first_meta['time_idx']} {first_meta['camera']} {first_meta['stem']}\n"
+                )
+                f.write(
+                    f"  last:  {last_meta['time_idx']} {last_meta['camera']} {last_meta['stem']}\n"
+                )
+                if chunk_idx > 0:
+                    prev_start, prev_end = self.chunk_indices[chunk_idx - 1]
+                    prev_overlap = self.img_meta[prev_end - self.overlap:prev_end]
+                    curr_overlap = self.img_meta[start_idx:start_idx + self.overlap]
+                    overlap_ok = prev_overlap == curr_overlap
+                    first_overlap = curr_overlap[0]
+                    last_overlap = curr_overlap[-1]
+                    f.write(
+                        f"  overlap_with_prev: {overlap_ok} "
+                        f"time_idx=[{first_overlap['time_idx']},{last_overlap['time_idx']}] "
+                        f"stem=[{first_overlap['stem']},{last_overlap['stem']}]\n"
+                    )
+                f.write("\n")
+        print(f"Chunk manifest saved to {manifest_path}")
+        self.save_multiview_frame_manifest()
 
     def _get_loop_camera_paths(self):
         if not self.is_multiview:
@@ -364,20 +559,32 @@ class VGGT_Long:
                     f"[MULTIVIEW ERROR] overlap={self.overlap} must be divisible by "
                     f"num_cameras={num_cameras}"
                 )
+            if self.chunk_alignment % num_cameras != 0:
+                raise ValueError(
+                    f"[MULTIVIEW ERROR] chunk_alignment={self.chunk_alignment} must be divisible by "
+                    f"num_cameras={num_cameras}"
+                )
             print(
                 f"  flattened multiview overlap: {self.overlap // num_cameras} timestamps x "
                 f"{num_cameras} cameras = {self.overlap} frame point maps"
             )
+            print(
+                f"  using alignment window: {self.chunk_alignment // num_cameras} timestamps x "
+                f"{num_cameras} cameras = {self.chunk_alignment} frame point maps"
+            )
 
-        point_map1 = chunk_data1['world_points'][-self.overlap:]
-        point_map2 = chunk_data2['world_points'][:self.overlap]
-        conf1 = chunk_data1['world_points_conf'][-self.overlap:]
-        conf2 = chunk_data2['world_points_conf'][:self.overlap]
+        alignment_count = self.chunk_alignment
+        chunk2_alignment_start = self.overlap - alignment_count
+        chunk2_alignment_end = self.overlap
+        point_map1 = chunk_data1['world_points'][-alignment_count:]
+        point_map2 = chunk_data2['world_points'][chunk2_alignment_start:chunk2_alignment_end]
+        conf1 = chunk_data1['world_points_conf'][-alignment_count:]
+        conf2 = chunk_data2['world_points_conf'][chunk2_alignment_start:chunk2_alignment_end]
 
         mask = None
         if chunk_data1["mask"] is not None:
-            mask1 = chunk_data1["mask"][-self.overlap:]
-            mask2 = chunk_data2["mask"][:self.overlap]
+            mask1 = chunk_data1["mask"][-alignment_count:]
+            mask2 = chunk_data2["mask"][chunk2_alignment_start:chunk2_alignment_end]
             mask = mask1.squeeze() & mask2.squeeze()
 
         return point_map1, point_map2, conf1, conf2, mask
@@ -431,16 +638,27 @@ class VGGT_Long:
                 self.loop_list = loop_list
 
     def process_single_chunk(self, range_1, chunk_idx=None, range_2=None, is_loop=False):
+        chunk_label = (
+            f"loop_{range_1[0]}_{range_1[1]}_{range_2[0]}_{range_2[1]}"
+            if is_loop else f"chunk_{chunk_idx}"
+        )
+        chunk_timer = time.perf_counter()
         start_idx, end_idx = range_1
         chunk_image_paths = self.img_list[start_idx:end_idx]
         if range_2 is not None:
             start_idx, end_idx = range_2
             chunk_image_paths += self.img_list[start_idx:end_idx]
 
-        predictions = self.model.infer_chunk(chunk_image_paths)
+        prepare_start = time.perf_counter()
+        model_image_paths = chunk_image_paths
+        print(f"[Timing][{chunk_label}] prepare model inputs: {time.perf_counter() - prepare_start:.3f}s")
+
+        predictions = self.model.infer_chunk(model_image_paths)
+        cpu_start = time.perf_counter()
         for key in predictions.keys():
             if isinstance(predictions[key], torch.Tensor):
                 predictions[key] = predictions[key].cpu().numpy().squeeze(0)
+        print(f"[Timing][{chunk_label}] tensor to cpu/numpy: {time.perf_counter() - cpu_start:.3f}s")
         
         # Save predictions to disk instead of keeping in memory
         if is_loop:
@@ -462,10 +680,90 @@ class VGGT_Long:
             self.all_camera_intrinsics.append((chunk_range, intrinsics))
 
         predictions['depth'] = np.squeeze(predictions['depth'])
+        mask_start = time.perf_counter()
+        self._apply_non_sky_confidence_mask(predictions, chunk_image_paths)
+        print(f"[Timing][{chunk_label}] apply mask: {time.perf_counter() - mask_start:.3f}s")
 
+        save_start = time.perf_counter()
         np.save(save_path, predictions)
+        print(f"[Timing][{chunk_label}] save npy: {time.perf_counter() - save_start:.3f}s")
+        if not is_loop and range_2 is None:
+            pcd_start = time.perf_counter()
+            self.save_chunk_pointcloud(predictions, chunk_idx, self.pcd_unaligned_dir)
+            print(f"[Timing][{chunk_label}] save pointcloud: {time.perf_counter() - pcd_start:.3f}s")
+
+        print(f"[Timing][{chunk_label}] total chunk: {time.perf_counter() - chunk_timer:.3f}s")
         
         return predictions if is_loop or range_2 is not None else None
+
+    def _apply_non_sky_confidence_mask(self, predictions, image_paths):
+        conf = predictions.get("world_points_conf")
+        if conf is None or len(image_paths) != conf.shape[0]:
+            return
+
+        final_hw = conf.shape[-2:]
+        image_resolution = self.config.get("Model", {}).get("image_resolution")
+        canvas_size = (
+            tuple(int(v) for v in image_resolution)
+            if image_resolution is not None
+            else _get_largest_canvas_size(image_paths)
+        )
+        padding_mask = _preprocess_pad_to_largest_valid_masks(image_paths, final_hw, canvas_size=canvas_size)
+        if self.use_sky_mask:
+            missing_sky_masks = [
+                image_path for image_path in image_paths
+                if _find_sky_mask_path(image_path) is None
+            ]
+            if missing_sky_masks and self.skyseg_session is None:
+                if "onnxruntime" not in globals():
+                    raise ImportError("onnxruntime is required for sky masking. Install it or run with --disable_sky_mask.")
+                if not os.path.exists("skyseg.onnx"):
+                    print("Downloading skyseg.onnx...")
+                    download_file_from_url(
+                        "https://huggingface.co/JianyuanWang/skyseg/resolve/main/skyseg.onnx",
+                        "skyseg.onnx",
+                    )
+                self.skyseg_session = onnxruntime.InferenceSession("skyseg.onnx")
+            sky_masks = [
+                _preprocess_sky_mask_on_largest_canvas(image_path, canvas_size, final_hw, self.skyseg_session)
+                for image_path in image_paths
+            ]
+            valid_mask = padding_mask & np.stack(sky_masks, axis=0)
+        else:
+            valid_mask = padding_mask
+        predictions["world_points_conf"] = conf * valid_mask.astype(conf.dtype)
+
+        if predictions.get("mask") is None:
+            predictions["mask"] = valid_mask
+        else:
+            predictions["mask"] = predictions["mask"].squeeze().astype(bool) & valid_mask
+
+    def save_chunk_pointcloud(self, chunk_data, chunk_number, output_dir):
+        points = chunk_data['world_points'].reshape(-1, 3)
+        colors = (chunk_data['images'].transpose(0, 2, 3, 1).reshape(-1, 3) * 255).astype(np.uint8)
+        confs = chunk_data['world_points_conf'].reshape(-1)
+        ply_path = os.path.join(output_dir, f'{chunk_number}_pcd.ply')
+        pointcloud_config = self.config['Model']['Pointcloud_Save']
+        use_conf_filter = pointcloud_config.get(
+            'use_conf_filter',
+            pointcloud_config.get('use_confidence_filtering', True),
+        )
+        valid_confs = confs[np.isfinite(confs) & (confs > 0)]
+        if use_conf_filter and len(valid_confs) > 0:
+            conf_percentile = float(pointcloud_config['conf_threshold_coef'])
+            if conf_percentile <= 1.0:
+                conf_percentile *= 100.0
+            conf_threshold = np.percentile(valid_confs, conf_percentile)
+        else:
+            conf_threshold = -1.0
+        save_confident_pointcloud_batch(
+            points=points,
+            colors=colors,
+            confs=confs,
+            output_path=ply_path,
+            conf_threshold=conf_threshold,
+            sample_ratio=pointcloud_config['sample_ratio']
+        )
     
     def process_long_sequence(self):
         if self.overlap >= self.chunk_size:
@@ -481,6 +779,7 @@ class VGGT_Long:
                 start_idx = i * step
                 end_idx = min(start_idx + self.chunk_size, len(self.img_list))
                 self.chunk_indices.append((start_idx, end_idx))
+        self.save_chunk_manifest()
 
         for chunk_idx in range(len(self.chunk_indices)):
             print(f'[Progress]: {chunk_idx}/{len(self.chunk_indices)-1}')
@@ -652,25 +951,10 @@ class VGGT_Long:
         print('Apply alignment')
         self.sim3_list = accumulate_sim3_transforms(self.sim3_list)
 
-        def save_chunk_pointcloud(chunk_data, chunk_number):
-            points = chunk_data['world_points'].reshape(-1, 3)
-            colors = (chunk_data['images'].transpose(0, 2, 3, 1).reshape(-1, 3) * 255).astype(np.uint8)
-            confs = chunk_data['world_points_conf'].reshape(-1)
-            ply_path = os.path.join(self.pcd_dir, f'{chunk_number}_pcd.ply')
-            save_confident_pointcloud_batch(
-                points=points,
-                colors=colors,
-                confs=confs,
-                output_path=ply_path,
-                conf_threshold=(np.mean(confs) * self.config['Model']['Pointcloud_Save']['conf_threshold_coef']
-                    if self.config['Model']['Pointcloud_Save'].get('use_conf_filter', True) else -1.0),
-                sample_ratio=self.config['Model']['Pointcloud_Save']['sample_ratio']
-            )
-
         chunk_data_first = np.load(os.path.join(self.result_unaligned_dir, "chunk_0.npy"),
                                       allow_pickle=True).item()
         np.save(os.path.join(self.result_aligned_dir, "chunk_0.npy"), chunk_data_first)
-        save_chunk_pointcloud(chunk_data_first, 0)
+        self.save_chunk_pointcloud(chunk_data_first, 0, self.pcd_dir)
 
         for chunk_idx in range(len(self.chunk_indices) - 1):
             print(f'Applying {chunk_idx + 1} -> {chunk_idx} (Total {len(self.chunk_indices) - 1})')
@@ -683,7 +967,7 @@ class VGGT_Long:
 
             aligned_path = os.path.join(self.result_aligned_dir, f"chunk_{chunk_idx + 1}.npy")
             np.save(aligned_path, chunk_data)
-            save_chunk_pointcloud(chunk_data, chunk_idx + 1)
+            self.save_chunk_pointcloud(chunk_data, chunk_idx + 1, self.pcd_dir)
 
         self.save_camera_poses()
         
@@ -919,27 +1203,29 @@ if __name__ == '__main__':
                         help='Camera folder name used for loop closure detection in multiview input')
     parser.add_argument('--traj_camera', type=str, required=False, default='FRONT',
                         help='Camera folder name whose poses are written to camera_poses.txt')
+    parser.add_argument('--save_dir', type=str, required=False, default=None,
+                        help='Directory where this run will be written. Defaults to exps/<image_dir>/<time>.')
+    parser.add_argument('--disable_sky_mask', action='store_true',
+                        help='Disable non-sky masking. By default, sky mask is applied like TALO.')
     args = parser.parse_args()
 
     config = load_config(args.config)
+    disable_sky_mask = bool(config.get('Model', {}).get('disable_sky_mask', False) or args.disable_sky_mask)
 
     image_dir = args.image_dir
-    path = image_dir.split("/")
-    current_datetime = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
-    exp_dir = './exps'
-
-    save_dir = os.path.join(
+    if args.save_dir is not None:
+        save_dir = args.save_dir
+    else:
+        current_datetime = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
+        exp_dir = './exps'
+        save_dir = os.path.join(
             exp_dir, image_dir.replace("/", "_"), current_datetime
         )
-    
-    # save_dir = os.path.join(
-    #     exp_dir, path[-3] + "_" + path[-2] + "_" + path[-1], current_datetime
-    # )
 
     if not os.path.exists(save_dir): 
         os.makedirs(save_dir)
-        print(f'The exp will be saved under dir: {save_dir}')
-        copy_file(args.config, save_dir)
+    print(f'The exp will be saved under dir: {save_dir}')
+    copy_file(args.config, save_dir)
 
     if config['Model']['align_method'] == 'numba':
         warmup_numba()
@@ -951,6 +1237,7 @@ if __name__ == '__main__':
         camera_order=args.camera_order,
         loop_camera=args.loop_camera,
         traj_camera=args.traj_camera,
+        use_sky_mask=not disable_sky_mask,
     )
     vggt_long.run()
     vggt_long.close()

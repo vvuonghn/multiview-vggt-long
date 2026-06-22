@@ -63,7 +63,7 @@ data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411_0.1 \
 ## 4. Run VGGT-Long On FRONT
 
 ```bash
-python vggt_long.py --image_dir data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411/image/front --config configs/waymo.yaml
+python vggt_long.py --image_dir /home/vuongho/workplace/multiview-vggt-long/data/waymo/183829460855609442/image/SIDE_RIGHT --config configs/waymo.yaml
 
 bash waymo/run.sh
 ```

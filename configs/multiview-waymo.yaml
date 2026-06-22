@@ -5,11 +5,15 @@ Model:
   # The script multiplies by the number of selected cameras.
   chunk_timesteps: 12
   overlap_timesteps: 6
+  chunk_alignment_timesteps: 4
   # Flattened-image fallback for scripts that do not understand *_timesteps.
   chunk_size: 60
   overlap: 30
+  pad_to_largest_canvas: True
   # Loop detection uses only --loop_camera in multiview-vggt-long.py.
   loop_chunk_size: 20
   loop_enable: True
   useDBoW: False
+  disable_sky_mask: False
   delete_temp_files: True
+  image_resolution: [1920,1280]

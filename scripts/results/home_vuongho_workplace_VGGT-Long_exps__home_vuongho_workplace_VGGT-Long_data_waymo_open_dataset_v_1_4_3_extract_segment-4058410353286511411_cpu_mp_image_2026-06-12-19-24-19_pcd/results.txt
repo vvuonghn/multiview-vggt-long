@@ -1,4 +1,0 @@
-rmse_accuracy: 0.610930312747491
-rmse_completion: 2.390204675023317
-chamfer_distance: 1.500567493885404
-mean_chamfer_distance: 0.8044591485223106

@@ -4,6 +4,7 @@ import numpy as np
 import sys
 import os
 import sys
+import time
 
 # -------------------------------------------------------
 # Base class for all 3D models used in the unified pipeline.
@@ -27,6 +28,10 @@ class Base3DModel(ABC):
         self.model = None
         self.k = None
         self.update = True
+
+    def _sync_if_cuda(self):
+        if self.device == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize()
 
     @abstractmethod
     def load(self):
@@ -87,8 +92,16 @@ class VGGTAdapter(Base3DModel):
         from base_models.vggt.utils.pose_enc import pose_encoding_to_extri_intri
 
         # Load images and preprocess them into a tensor: [B, 3, H, W]
-        images = load_and_preprocess_images(image_paths).to(self.device)
+        load_start = time.perf_counter()
+        images = load_and_preprocess_images(
+            image_paths,
+            pad_to_largest_canvas=self.config['Model'].get('pad_to_largest_canvas', False),
+            canvas_size=self.config['Model'].get('image_resolution'),
+        ).to(self.device)
+        self._sync_if_cuda()
+        load_elapsed = time.perf_counter() - load_start
         print(f"Loaded {len(images)} images")
+        print(f"[Timing] load image: {load_elapsed:.3f}s")
 
         assert len(images.shape) == 4
         assert images.shape[1] == 3
@@ -108,7 +121,11 @@ class VGGTAdapter(Base3DModel):
                          ], dim=0)
 
                     # Run VGGT
+                    self._sync_if_cuda()
+                    recon_start = time.perf_counter()
                     predictions = self.model(images)
+                    self._sync_if_cuda()
+                    print(f"[Timing] 3d reconstruction: {time.perf_counter() - recon_start:.3f}s")
 
                     # Restore original ordering back to match input order.
                     # All predicted fields must be reordered consistently.
@@ -155,10 +172,15 @@ class VGGTAdapter(Base3DModel):
             torch.cuda.empty_cache()
             with torch.no_grad():
                 with torch.cuda.amp.autocast(dtype=self.dtype):
+                    self._sync_if_cuda()
+                    recon_start = time.perf_counter()
                     predictions = self.model(images)
+                    self._sync_if_cuda()
+                    print(f"[Timing] 3d reconstruction: {time.perf_counter() - recon_start:.3f}s")
             torch.cuda.empty_cache()
 
         # Convert pose encoding into extrinsic (C2W) and intrinsic matrices
+        pose_start = time.perf_counter()
         print("Converting pose encoding to extrinsic and intrinsic matrices...")
         extrinsic, intrinsic = pose_encoding_to_extri_intri(predictions["pose_enc"], images.shape[-2:])
 
@@ -173,6 +195,8 @@ class VGGTAdapter(Base3DModel):
         # Inverse to get C2W
         predictions["extrinsic"] = torch.inverse(extrinsic_homo)
         predictions["intrinsic"] = intrinsic
+        self._sync_if_cuda()
+        print(f"[Timing] pose conversion: {time.perf_counter() - pose_start:.3f}s")
         ##point : torch.Size([1, 60, 154, 518, 3])
         ##conf : torch.Size([1, 60, 154, 518])
         ##depth : torch.Size([1, 60, 154, 518, 1])

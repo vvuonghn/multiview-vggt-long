@@ -1,0 +1,309 @@
+from collections import OrderedDict
+import json
+import re
+from pathlib import Path
+
+
+SEQUENCES = [
+    "163453191685903",
+    "183829460855609",
+    "315615587265462",
+    "346181117917711",
+    "405841035328651",
+    "520018670674820",
+    "610454533463565",
+]
+
+POSE_METRICS = ["ATE↓", "RTE↓", "RRE↓"]
+RECON_METRICS = ["Acc.↓", "Com.↓", "Cha.↓"]
+POSE_METRIC_KEYS = ["ATE_RMSE", "RTE_RMSE", "RRE_RMSE"]
+RECON_METRIC_KEYS = ["acc", "comp", "chamfer"]
+EXP_ROOT = Path(__file__).resolve().parent / "exps/waymo-multiview/2026-06-19-19-52-59"
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def zero_scores(metrics):
+    return {seq: tuple([0.0] * len(metrics)) for seq in SEQUENCES}
+
+
+def load_our_scores(exp_root, metric_group, metric_keys):
+    scores = {}
+
+    for seq in SEQUENCES:
+        seq_dir = next(
+            (
+                child
+                for child in exp_root.iterdir()
+                if child.is_dir() and child.name.startswith(seq)
+            ),
+            None,
+        )
+
+        if seq_dir is None:
+            raise FileNotFoundError(f"Missing experiment directory for sequence {seq} under {exp_root}")
+
+        metrics_path = seq_dir / "eval_metrics.json"
+        if not metrics_path.is_file():
+            raise FileNotFoundError(f"Missing metrics file: {metrics_path}")
+
+        with metrics_path.open("r", encoding="utf-8") as handle:
+            metrics_data = json.load(handle)
+
+        scores[seq] = tuple(metrics_data[metric_group][key] for key in metric_keys)
+
+    return scores
+
+
+OUR_POSE_REPORT = load_our_scores(EXP_ROOT, "trajectory", POSE_METRIC_KEYS)
+OUR_RECON_REPORT = load_our_scores(EXP_ROOT, "pcd_after_icp", RECON_METRIC_KEYS)
+
+
+POSE_REPORT = OrderedDict([
+    ("VGGT-Long", {
+        "163453191685903": (1.85, 0.36, 0.54),
+        "183829460855609": (0.28, 0.20, 0.50),
+        "315615587265462": (1.59, 0.38, 0.78),
+        "346181117917711": (1.45, 0.40, 0.89),
+        "405841035328651": (1.41, 0.31, 0.66),
+        "520018670674820": (2.76, 0.38, 1.07),
+        "610454533463565": (0.55, 0.24, 0.56),
+    }),
+    ("VGGT-SLAM", {
+        "163453191685903": (12.45, 4.16, 4.39),
+        "183829460855609": (1.04, 0.97, 3.84),
+        "315615587265462": (13.18, 4.01, 4.79),
+        "346181117917711": (16.35, 11.16, 17.32),
+        "405841035328651": (7.04, 3.88, 10.36),
+        "520018670674820": (34.75, 13.72, 31.05),
+        "610454533463565": (0.64, 0.60, 4.58),
+    }),
+    ("TALO", {
+        "163453191685903": (1.37, 0.32, 0.15),
+        "183829460855609": (0.10, 0.07, 0.08),
+        "315615587265462": (0.63, 0.23, 0.13),
+        "346181117917711": (2.30, 0.68, 0.14),
+        "405841035328651": (0.91, 0.19, 0.13),
+        "520018670674820": (2.21, 0.40, 0.25),
+        "610454533463565": (0.10, 0.07, 0.08),
+    }),
+    ("OUR", OUR_POSE_REPORT),
+])
+
+
+RECON_REPORT = OrderedDict([
+    ("VGGT-Long", {
+        "163453191685903": (0.62, 0.84, 0.73),
+        "183829460855609": (0.26, 0.71, 0.49),
+        "315615587265462": (0.76, 0.78, 0.77),
+        "346181117917711": (0.85, 1.40, 1.13),
+        "405841035328651": (0.55, 0.80, 0.68),
+        "520018670674820": (0.89, 0.99, 0.94),
+        "610454533463565": (0.56, 0.48, 0.52),
+    }),
+    ("VGGT-SLAM", {
+        "163453191685903": (3.87, 6.50, 5.18),
+        "183829460855609": (5.04, 6.44, 5.74),
+        "315615587265462": (9.06, 8.67, 8.87),
+        "346181117917711": (9.46, 9.39, 9.43),
+        "405841035328651": (7.37, 8.24, 7.80),
+        "520018670674820": (5.22, 9.24, 7.23),
+        "610454533463565": (5.12, 3.66, 4.39),
+    }),
+    ("TALO", {
+        "163453191685903": (0.46, 0.58, 0.52),
+        "183829460855609": (0.18, 0.82, 0.50),
+        "315615587265462": (0.48, 0.63, 0.56),
+        "346181117917711": (0.61, 1.28, 0.94),
+        "405841035328651": (0.37, 0.68, 0.52),
+        "520018670674820": (0.74, 1.06, 0.90),
+        "610454533463565": (0.35, 0.40, 0.37),
+    }),
+    ("OUR", OUR_RECON_REPORT),
+])
+
+
+def compute_avg(scores, metrics):
+    avg_values = []
+
+    for metric_idx in range(len(metrics)):
+        values = [scores[seq][metric_idx] for seq in SEQUENCES]
+        avg_values.append(sum(values) / len(values))
+
+    return tuple(avg_values)
+
+
+def build_rows(report, metrics):
+    rows = []
+
+    for method_name, scores in report.items():
+        row = [method_name]
+
+        for seq in SEQUENCES:
+            row.extend(scores[seq])
+
+        avg_values = compute_avg(scores, metrics)
+        row.extend(avg_values)
+
+        rows.append(row)
+
+    return rows
+
+
+def format_value(value):
+    return f"{value:.2f}"
+
+
+def visible_len(text):
+    return len(ANSI_RE.sub("", str(text)))
+
+
+def pad_visible(text, width):
+    text = str(text)
+    return text + " " * max(width - visible_len(text), 0)
+
+
+def colorize(text, enabled):
+    if not enabled:
+        return text
+
+    return f"\033[1;32m{text}\033[0m"
+
+
+def get_best_value_indices(rows):
+    best_indices = {}
+
+    for col_idx in range(1, len(rows[0])):
+        best_value = min(row[col_idx] for row in rows)
+        best_indices[col_idx] = {
+            row_idx for row_idx, row in enumerate(rows) if row[col_idx] == best_value
+        }
+
+    return best_indices
+
+
+def get_shared_col_widths():
+    group_names = SEQUENCES + ["Avg."]
+    num_cols = 1 + len(group_names) * 3
+
+    pose_rows = build_rows(POSE_REPORT, POSE_METRICS)
+    recon_rows = build_rows(RECON_REPORT, RECON_METRICS)
+    all_rows = pose_rows + recon_rows
+
+    col_widths = [0] * num_cols
+
+    col_widths[0] = max(
+        len("Method"),
+        max(len(row[0]) for row in all_rows),
+    )
+
+    for row in all_rows:
+        for col_idx, value in enumerate(row):
+            if col_idx == 0:
+                col_widths[col_idx] = max(col_widths[col_idx], len(str(value)))
+            else:
+                col_widths[col_idx] = max(col_widths[col_idx], len(format_value(value)))
+
+    for group_idx, _ in enumerate(group_names):
+        for metric_idx in range(3):
+            col_idx = 1 + group_idx * 3 + metric_idx
+
+            metric_width = max(
+                len(POSE_METRICS[metric_idx]),
+                len(RECON_METRICS[metric_idx]),
+            )
+
+            col_widths[col_idx] = max(col_widths[col_idx], metric_width)
+
+    # Make each sample-ID group wide enough for the ID text
+    for group_idx, group_name in enumerate(group_names):
+        start_col = 1 + group_idx * 3
+
+        group_width = sum(col_widths[start_col:start_col + 3])
+        group_width += 3 * 2
+
+        if len(group_name) > group_width:
+            extra = len(group_name) - group_width
+            add_each = extra // 3
+            remainder = extra % 3
+
+            for metric_idx in range(3):
+                col_widths[start_col + metric_idx] += add_each
+
+            for metric_idx in range(remainder):
+                col_widths[start_col + metric_idx] += 1
+
+    return col_widths
+
+
+def print_table(title, report, metrics, col_widths):
+    group_names = SEQUENCES + ["Avg."]
+    rows = build_rows(report, metrics)
+    best_indices = get_best_value_indices(rows)
+    use_color = True
+
+    def separator():
+        return "+-" + "-+-".join("-" * w for w in col_widths) + "-+"
+
+    def row_line(values):
+        return "| " + " | ".join(
+            pad_visible(values[i], col_widths[i])
+            for i in range(len(values))
+        ) + " |"
+
+    def header_group_line():
+        line = "| "
+        line += "Method".ljust(col_widths[0]) + " | "
+
+        start_col = 1
+
+        for group_name in group_names:
+            group_width = sum(col_widths[start_col:start_col + 3])
+            group_width += 3 * 2
+
+            line += str(group_name).center(group_width) + " | "
+            start_col += 3
+
+        return line
+
+    header_metrics = [""]
+    for _ in group_names:
+        header_metrics.extend(metrics)
+
+    print("\n" + title)
+    print(separator())
+    print(header_group_line())
+    print(row_line(header_metrics))
+    print(separator())
+
+    for row_idx, row in enumerate(rows):
+        rendered_row = [row[0]]
+
+        for col_idx, value in enumerate(row[1:], start=1):
+            rendered_value = format_value(value)
+            rendered_row.append(colorize(rendered_value, use_color and row_idx in best_indices[col_idx]))
+
+        print(row_line(rendered_row))
+
+    print(separator())
+
+
+def main():
+    shared_col_widths = get_shared_col_widths()
+
+    print_table(
+        title="TABLE 1: Pose / Trajectory Error Report",
+        report=POSE_REPORT,
+        metrics=POSE_METRICS,
+        col_widths=shared_col_widths,
+    )
+
+    print_table(
+        title="TABLE 2: Reconstruction Error Report",
+        report=RECON_REPORT,
+        metrics=RECON_METRICS,
+        col_widths=shared_col_widths,
+    )
+
+
+if __name__ == "__main__":
+    main()

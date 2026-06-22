@@ -706,9 +706,9 @@ if __name__ == "__main__":
     main()
 
 # python scripts/extract_data_cpu.py \
-# data/waymo_open_dataset_v_1_4_3/training/segment-4058410353286511411_3980_000_4000_000_with_camera_labels.tfrecord \
-# data/waymo_open_dataset_v_1_4_3/extract/segment-4058410353286511411_cpus \
-# --downsample_ratio 0.1 \
+# /home/vuongho/workplace/dataset/waymo_open_dataset_v_1_4_3/segment-4058410353286511411_3980_000_4000_000_with_camera_labels.tfrecord \
+# /home/vuongho/workplace/dataset/extract_waymo_open_dataset_v_1_4_3/4058410353286511411 \
+# --downsample_ratio 1.0 \
 # --first_frame 0 \
 # --last_frame -1 \
 # --use_color \

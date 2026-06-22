@@ -193,26 +193,59 @@ cython_debug/
 .cursorignore
 .cursorindexingignore
 
-__pycache__/
-__pycache__/*
-**/__pycache__
+# Local editor / agent state
 .vscode/
-.vscode/*
-.pyc
+.idea/
+.agents/
+.codex/
+launch.json
 
-# vggt-long
-data/*
-exps/*
+# Project datasets and generated experiment outputs
+data/
 exps/
+results/
+scripts/results/
+outputs/
+runs/
+logs/
+wandb/
+tensorboard/
+
+# Model weights, checkpoints, and large ML artifacts
 weights/
-weights/*
 *.ckpt
 *.pth
+*.pt
+*.bin
+*.safetensors
+*.onnx
 *.npy
+*.npz
+*.pkl
+*.pickle
+*.joblib
+ORBvoc.txt
+
+# Dataset/archive files that should be fetched or regenerated locally
+*.tfrecord
+*.record
+*.bag
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.rar
+*.7z
+
+# Generated geometry / reconstruction outputs
 *.ply
 *.pcd
-*.pt
-*.onnx
-ORBvoc.txt
+*.las
+*.laz
+*.obj
+
+# Local run scripts and scratch files
 exp.sh
-launch.json
+scratch/
+tmp/
+temp/
