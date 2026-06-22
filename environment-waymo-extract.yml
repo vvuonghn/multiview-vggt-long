@@ -1,0 +1,15 @@
+name: waymo-extract
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.8
+  - pip
+  - numpy=1.19.5
+  - pillow
+  - tqdm
+  - pip:
+      - tensorflow==2.6.0
+      - protobuf==3.20.3
+      - opencv-python-headless==4.5.5.64
+      - waymo-open-dataset-tf-2-6-0>=1.4.5
