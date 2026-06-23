@@ -33,7 +33,13 @@ import numpy as np
 import tensorflow as tf
 from PIL import Image
 from waymo_open_dataset.utils import box_utils, range_image_utils, transform_utils
-from waymo_open_dataset.wdl_limited.camera.ops import py_camera_model_ops
+
+try:
+    # Official wheels expose camera ops under the public package path.
+    from waymo_open_dataset.camera.ops import py_camera_model_ops
+except ImportError:
+    # Vendored Waymo source trees may still use the older internal namespace.
+    from waymo_open_dataset.wdl_limited.camera.ops import py_camera_model_ops
 
 
 _WORKER_PROCESSOR = None
