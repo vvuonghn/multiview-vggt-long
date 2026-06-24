@@ -197,7 +197,10 @@ cython_debug/
 .vscode/
 .idea/
 .agents/
+.codex
 .codex/
+.conda-env/
+.gcloud/
 launch.json
 
 # Project datasets and generated experiment outputs
@@ -210,6 +213,7 @@ runs/
 logs/
 wandb/
 tensorboard/
+thirdparty/waymo-open-dataset/
 
 # Model weights, checkpoints, and large ML artifacts
 weights/

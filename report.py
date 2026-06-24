@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 from collections import OrderedDict
 import json
 import re
@@ -14,11 +15,11 @@ SEQUENCES = [
     "610454533463565",
 ]
 
-POSE_METRICS = ["ATE↓", "RTE↓", "RRE↓"]
-RECON_METRICS = ["Acc.↓", "Com.↓", "Cha.↓"]
+POSE_METRICS = ["ATE", "RTE", "RRE"]
+RECON_METRICS = ["Acc.", "Com.", "Cha."]
 POSE_METRIC_KEYS = ["ATE_RMSE", "RTE_RMSE", "RRE_RMSE"]
 RECON_METRIC_KEYS = ["acc", "comp", "chamfer"]
-EXP_ROOT = Path(__file__).resolve().parent / "exps/waymo-multiview/2026-06-19-19-52-59"
+EXP_ROOT = Path(__file__).resolve().parent / "exps/waymo-multiview/2026-06-22-23-56-52"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -40,11 +41,13 @@ def load_our_scores(exp_root, metric_group, metric_keys):
         )
 
         if seq_dir is None:
-            raise FileNotFoundError(f"Missing experiment directory for sequence {seq} under {exp_root}")
+            scores[seq] = None
+            continue
 
         metrics_path = seq_dir / "eval_metrics.json"
         if not metrics_path.is_file():
-            raise FileNotFoundError(f"Missing metrics file: {metrics_path}")
+            scores[seq] = None
+            continue
 
         with metrics_path.open("r", encoding="utf-8") as handle:
             metrics_data = json.load(handle)
@@ -126,8 +129,12 @@ def compute_avg(scores, metrics):
     avg_values = []
 
     for metric_idx in range(len(metrics)):
-        values = [scores[seq][metric_idx] for seq in SEQUENCES]
-        avg_values.append(sum(values) / len(values))
+        values = [
+            scores[seq][metric_idx]
+            for seq in SEQUENCES
+            if scores[seq] is not None
+        ]
+        avg_values.append(sum(values) / len(values) if values else None)
 
     return tuple(avg_values)
 
@@ -139,7 +146,11 @@ def build_rows(report, metrics):
         row = [method_name]
 
         for seq in SEQUENCES:
-            row.extend(scores[seq])
+            values = scores[seq]
+            if values is None:
+                row.extend([None] * len(metrics))
+            else:
+                row.extend(values)
 
         avg_values = compute_avg(scores, metrics)
         row.extend(avg_values)
@@ -150,6 +161,8 @@ def build_rows(report, metrics):
 
 
 def format_value(value):
+    if value is None:
+        return "-"
     return f"{value:.2f}"
 
 
@@ -173,9 +186,16 @@ def get_best_value_indices(rows):
     best_indices = {}
 
     for col_idx in range(1, len(rows[0])):
-        best_value = min(row[col_idx] for row in rows)
+        values = [row[col_idx] for row in rows if row[col_idx] is not None]
+        if not values:
+            best_indices[col_idx] = set()
+            continue
+
+        best_value = min(values)
         best_indices[col_idx] = {
-            row_idx for row_idx, row in enumerate(rows) if row[col_idx] == best_value
+            row_idx
+            for row_idx, row in enumerate(rows)
+            if row[col_idx] == best_value
         }
 
     return best_indices
