@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 from collections import OrderedDict
+import argparse
 import json
 import re
 from pathlib import Path
@@ -19,7 +20,7 @@ POSE_METRICS = ["ATE", "RTE", "RRE"]
 RECON_METRICS = ["Acc.", "Com.", "Cha."]
 POSE_METRIC_KEYS = ["ATE_RMSE", "RTE_RMSE", "RRE_RMSE"]
 RECON_METRIC_KEYS = ["acc", "comp", "chamfer"]
-EXP_ROOT = Path(__file__).resolve().parent / "exps/waymo-multiview/2026-06-22-23-56-52"
+DEFAULT_EXP_ROOT = Path(__file__).resolve().parent / "exps/waymo-multiview/2026-06-22-23-56-52"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -29,6 +30,9 @@ def zero_scores(metrics):
 
 def load_our_scores(exp_root, metric_group, metric_keys):
     scores = {}
+
+    if not exp_root.is_dir():
+        return {seq: None for seq in SEQUENCES}
 
     for seq in SEQUENCES:
         seq_dir = next(
@@ -57,11 +61,7 @@ def load_our_scores(exp_root, metric_group, metric_keys):
     return scores
 
 
-OUR_POSE_REPORT = load_our_scores(EXP_ROOT, "trajectory", POSE_METRIC_KEYS)
-OUR_RECON_REPORT = load_our_scores(EXP_ROOT, "pcd_after_icp", RECON_METRIC_KEYS)
-
-
-POSE_REPORT = OrderedDict([
+BASE_POSE_REPORT = OrderedDict([
     ("VGGT-Long", {
         "163453191685903": (1.85, 0.36, 0.54),
         "183829460855609": (0.28, 0.20, 0.50),
@@ -89,11 +89,10 @@ POSE_REPORT = OrderedDict([
         "520018670674820": (2.21, 0.40, 0.25),
         "610454533463565": (0.10, 0.07, 0.08),
     }),
-    ("OUR", OUR_POSE_REPORT),
 ])
 
 
-RECON_REPORT = OrderedDict([
+BASE_RECON_REPORT = OrderedDict([
     ("VGGT-Long", {
         "163453191685903": (0.62, 0.84, 0.73),
         "183829460855609": (0.26, 0.71, 0.49),
@@ -121,8 +120,24 @@ RECON_REPORT = OrderedDict([
         "520018670674820": (0.74, 1.06, 0.90),
         "610454533463565": (0.35, 0.40, 0.37),
     }),
-    ("OUR", OUR_RECON_REPORT),
 ])
+
+
+POSE_REPORT = None
+RECON_REPORT = None
+
+
+def set_our_reports(exp_root):
+    global POSE_REPORT, RECON_REPORT
+
+    our_pose_report = load_our_scores(exp_root, "trajectory", POSE_METRIC_KEYS)
+    our_recon_report = load_our_scores(exp_root, "pcd_after_icp", RECON_METRIC_KEYS)
+
+    POSE_REPORT = OrderedDict(BASE_POSE_REPORT)
+    POSE_REPORT["OUR"] = our_pose_report
+
+    RECON_REPORT = OrderedDict(BASE_RECON_REPORT)
+    RECON_REPORT["OUR"] = our_recon_report
 
 
 def compute_avg(scores, metrics):
@@ -308,6 +323,19 @@ def print_table(title, report, metrics, col_widths):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Print Waymo report tables.")
+    parser.add_argument(
+        "--exp_root",
+        type=Path,
+        default=DEFAULT_EXP_ROOT,
+        help="Experiment root containing one subdirectory per Waymo sequence.",
+    )
+    args = parser.parse_args()
+
+    exp_root = args.exp_root.expanduser().resolve()
+    set_our_reports(exp_root)
+    print(f"OUR exp root: {exp_root}")
+
     shared_col_widths = get_shared_col_widths()
 
     print_table(
