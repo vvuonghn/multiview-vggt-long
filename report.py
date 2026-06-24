@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import argparse
 from collections import OrderedDict
 import json
 import re
@@ -19,7 +20,8 @@ POSE_METRICS = ["ATE", "RTE", "RRE"]
 RECON_METRICS = ["Acc.", "Com.", "Cha."]
 POSE_METRIC_KEYS = ["ATE_RMSE", "RTE_RMSE", "RRE_RMSE"]
 RECON_METRIC_KEYS = ["acc", "comp", "chamfer"]
-EXP_ROOT = Path(__file__).resolve().parent / "exps/waymo-multiview/2026-06-22-23-56-52"
+EXP_BASE_ROOT = Path(__file__).resolve().parent / "exps/waymo-multiview"
+DEFAULT_EXP_NAME = "2026-06-23-22-53-49"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -57,12 +59,16 @@ def load_our_scores(exp_root, metric_group, metric_keys):
     return scores
 
 
-OUR_POSE_REPORT = load_our_scores(EXP_ROOT, "trajectory", POSE_METRIC_KEYS)
-OUR_RECON_REPORT = load_our_scores(EXP_ROOT, "pcd_after_icp", RECON_METRIC_KEYS)
+def build_our_reports(exp_root):
+    return (
+        load_our_scores(exp_root, "trajectory", POSE_METRIC_KEYS),
+        load_our_scores(exp_root, "pcd_after_icp", RECON_METRIC_KEYS),
+    )
 
 
-POSE_REPORT = OrderedDict([
-    ("VGGT-Long", {
+def build_pose_report(our_pose_report):
+    return OrderedDict([
+        ("VGGT-Long", {
         "163453191685903": (1.85, 0.36, 0.54),
         "183829460855609": (0.28, 0.20, 0.50),
         "315615587265462": (1.59, 0.38, 0.78),
@@ -88,13 +94,14 @@ POSE_REPORT = OrderedDict([
         "405841035328651": (0.91, 0.19, 0.13),
         "520018670674820": (2.21, 0.40, 0.25),
         "610454533463565": (0.10, 0.07, 0.08),
-    }),
-    ("OUR", OUR_POSE_REPORT),
-])
+        }),
+        ("OUR", our_pose_report),
+    ])
 
 
-RECON_REPORT = OrderedDict([
-    ("VGGT-Long", {
+def build_recon_report(our_recon_report):
+    return OrderedDict([
+        ("VGGT-Long", {
         "163453191685903": (0.62, 0.84, 0.73),
         "183829460855609": (0.26, 0.71, 0.49),
         "315615587265462": (0.76, 0.78, 0.77),
@@ -120,9 +127,9 @@ RECON_REPORT = OrderedDict([
         "405841035328651": (0.37, 0.68, 0.52),
         "520018670674820": (0.74, 1.06, 0.90),
         "610454533463565": (0.35, 0.40, 0.37),
-    }),
-    ("OUR", OUR_RECON_REPORT),
-])
+        }),
+        ("OUR", our_recon_report),
+    ])
 
 
 def compute_avg(scores, metrics):
@@ -201,12 +208,12 @@ def get_best_value_indices(rows):
     return best_indices
 
 
-def get_shared_col_widths():
+def get_shared_col_widths(pose_report, recon_report):
     group_names = SEQUENCES + ["Avg."]
     num_cols = 1 + len(group_names) * 3
 
-    pose_rows = build_rows(POSE_REPORT, POSE_METRICS)
-    recon_rows = build_rows(RECON_REPORT, RECON_METRICS)
+    pose_rows = build_rows(pose_report, POSE_METRICS)
+    recon_rows = build_rows(recon_report, RECON_METRICS)
     all_rows = pose_rows + recon_rows
 
     col_widths = [0] * num_cols
@@ -307,19 +314,37 @@ def print_table(title, report, metrics, col_widths):
     print(separator())
 
 
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--exp",
+        default=DEFAULT_EXP_NAME,
+        help="Experiment directory name under exps/waymo-multiview/",
+    )
+    return parser.parse_args()
+
+
 def main():
-    shared_col_widths = get_shared_col_widths()
+    args = parse_args()
+    exp_root = EXP_BASE_ROOT / args.exp
+    if not exp_root.is_dir():
+        raise SystemExit(f"Experiment directory not found: {exp_root}")
+
+    our_pose_report, our_recon_report = build_our_reports(exp_root)
+    pose_report = build_pose_report(our_pose_report)
+    recon_report = build_recon_report(our_recon_report)
+    shared_col_widths = get_shared_col_widths(pose_report, recon_report)
 
     print_table(
         title="TABLE 1: Pose / Trajectory Error Report",
-        report=POSE_REPORT,
+        report=pose_report,
         metrics=POSE_METRICS,
         col_widths=shared_col_widths,
     )
 
     print_table(
         title="TABLE 2: Reconstruction Error Report",
-        report=RECON_REPORT,
+        report=recon_report,
         metrics=RECON_METRICS,
         col_widths=shared_col_widths,
     )
