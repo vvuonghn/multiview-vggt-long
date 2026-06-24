@@ -954,7 +954,6 @@ class VGGT_Long:
         chunk_data_first = np.load(os.path.join(self.result_unaligned_dir, "chunk_0.npy"),
                                       allow_pickle=True).item()
         np.save(os.path.join(self.result_aligned_dir, "chunk_0.npy"), chunk_data_first)
-        self.save_chunk_pointcloud(chunk_data_first, 0, self.pcd_dir)
 
         for chunk_idx in range(len(self.chunk_indices) - 1):
             print(f'Applying {chunk_idx + 1} -> {chunk_idx} (Total {len(self.chunk_indices) - 1})')
@@ -967,9 +966,15 @@ class VGGT_Long:
 
             aligned_path = os.path.join(self.result_aligned_dir, f"chunk_{chunk_idx + 1}.npy")
             np.save(aligned_path, chunk_data)
-            self.save_chunk_pointcloud(chunk_data, chunk_idx + 1, self.pcd_dir)
 
-        self.save_camera_poses()
+        all_poses, all_intrinsics, traj_camera = self.build_aligned_camera_poses()
+        if self.config.get('Model', {}).get('rig_calibration', False):
+            refined_poses = self.apply_rig_calibration(all_poses, traj_camera)
+            self.apply_pose_refinement_to_pointclouds(all_poses, refined_poses)
+            all_poses = refined_poses
+
+        self.save_aligned_pointclouds()
+        self.save_camera_poses(all_poses, all_intrinsics, traj_camera)
         
         print('Done.')
 
@@ -996,26 +1001,7 @@ class VGGT_Long:
 
         self.process_long_sequence()
 
-    def save_camera_poses(self):
-        '''
-        Save camera poses from all chunks to txt and ply files
-        - txt file: Each line contains a 4x4 C2W matrix flattened into 16 numbers
-        - ply file: Camera poses visualized as points with different colors for each chunk
-        '''
-        chunk_colors = [
-            [255, 0, 0],  # Red
-            [0, 255, 0],  # Green
-            [0, 0, 255],  # Blue
-            [255, 255, 0],  # Yellow
-            [255, 0, 255],  # Magenta
-            [0, 255, 255],  # Cyan
-            [128, 0, 0],  # Dark Red
-            [0, 128, 0],  # Dark Green
-            [0, 0, 128],  # Dark Blue
-            [128, 128, 0],  # Olive
-        ]
-        print("Saving all camera poses to txt file...")
-
+    def build_aligned_camera_poses(self):
         all_poses = [None] * len(self.img_list)
         all_intrinsics = [None] * len(self.img_list)
 
@@ -1054,8 +1040,35 @@ class VGGT_Long:
                 f"{self.active_camera_order}"
             )
 
-        if self.config.get('Model', {}).get('rig_calibration', False):
-            all_poses = self.apply_rig_calibration(all_poses, traj_camera)
+        return all_poses, all_intrinsics, traj_camera
+
+    def save_aligned_pointclouds(self):
+        for chunk_idx in range(len(self.chunk_indices)):
+            chunk_data = np.load(
+                os.path.join(self.result_aligned_dir, f"chunk_{chunk_idx}.npy"),
+                allow_pickle=True,
+            ).item()
+            self.save_chunk_pointcloud(chunk_data, chunk_idx, self.pcd_dir)
+
+    def save_camera_poses(self, all_poses, all_intrinsics, traj_camera):
+        '''
+        Save camera poses from all chunks to txt and ply files
+        - txt file: Each line contains a 4x4 C2W matrix flattened into 16 numbers
+        - ply file: Camera poses visualized as points with different colors for each chunk
+        '''
+        chunk_colors = [
+            [255, 0, 0],  # Red
+            [0, 255, 0],  # Green
+            [0, 0, 255],  # Blue
+            [255, 255, 0],  # Yellow
+            [255, 0, 255],  # Magenta
+            [0, 255, 255],  # Cyan
+            [128, 0, 0],  # Dark Red
+            [0, 128, 0],  # Dark Green
+            [0, 0, 128],  # Dark Blue
+            [128, 128, 0],  # Olive
+        ]
+        print("Saving all camera poses to txt file...")
 
         all_poses_path = os.path.join(self.output_dir, 'camera_poses_all_views.txt')
         with open(all_poses_path, 'w') as f:
@@ -1132,6 +1145,13 @@ class VGGT_Long:
             rotation = u @ vt
         return rotation
 
+    def _average_poses(self, poses):
+        poses = np.asarray(poses, dtype=np.float64)
+        avg_pose = np.eye(4, dtype=np.float64)
+        avg_pose[:3, :3] = self._project_to_so3(poses[:, :3, :3].sum(axis=0))
+        avg_pose[:3, 3] = poses[:, :3, 3].mean(axis=0)
+        return avg_pose
+
     def estimate_rig_poses(self, all_poses, ref_camera):
         if not self.is_multiview:
             raise ValueError("Rig calibration requires multiview input.")
@@ -1180,7 +1200,12 @@ class VGGT_Long:
         calibrated_poses = list(all_poses)
         for timestep_idx in range(num_timesteps):
             base_idx = timestep_idx * num_cameras
-            ref_pose = all_poses[base_idx + ref_camera_idx]
+            ref_pose_estimates = []
+            for camera_idx in range(num_cameras):
+                camera_pose = all_poses[base_idx + camera_idx]
+                ref_pose_estimates.append(camera_pose @ np.linalg.inv(rig_poses[camera_idx]))
+
+            ref_pose = self._average_poses(ref_pose_estimates)
             for camera_idx in range(num_cameras):
                 calibrated_poses[base_idx + camera_idx] = ref_pose @ rig_poses[camera_idx]
 
@@ -1191,9 +1216,38 @@ class VGGT_Long:
             for camera_name, rig_pose in zip(self.active_camera_order, rig_poses):
                 flat_pose = rig_pose.flatten()
                 f.write(f"{camera_name}: {' '.join([str(x) for x in flat_pose])}\n")
-        print(f"Applied rig calibration using reference camera '{ref_camera}'")
+        print(f"Applied rig calibration with fused reference camera '{ref_camera}'")
         print(f"Rig calibration saved to {rig_path}")
         return calibrated_poses
+
+    @staticmethod
+    def _apply_se3_to_points(points, transform):
+        rotation = transform[:3, :3]
+        translation = transform[:3, 3]
+        return points @ rotation.T + translation
+
+    def apply_pose_refinement_to_pointclouds(self, old_poses, new_poses):
+        if len(old_poses) != len(new_poses):
+            raise ValueError("old and new pose lists must have the same length")
+
+        print("Refining aligned point clouds using rig-calibrated poses...")
+        for chunk_idx, chunk_range in enumerate(self.chunk_indices):
+            aligned_path = os.path.join(self.result_aligned_dir, f"chunk_{chunk_idx}.npy")
+            chunk_data = np.load(aligned_path, allow_pickle=True).item()
+
+            for local_idx, global_idx in enumerate(range(chunk_range[0], chunk_range[1])):
+                old_pose = old_poses[global_idx]
+                new_pose = new_poses[global_idx]
+                if old_pose is None or new_pose is None:
+                    raise RuntimeError(f"Missing pose while refining point cloud at frame {global_idx}")
+
+                delta = new_pose @ np.linalg.inv(old_pose)
+                chunk_data['world_points'][local_idx] = self._apply_se3_to_points(
+                    chunk_data['world_points'][local_idx],
+                    delta,
+                )
+
+            np.save(aligned_path, chunk_data)
 
     def close(self):
         '''
