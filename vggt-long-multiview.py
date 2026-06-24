@@ -1047,6 +1047,16 @@ class VGGT_Long:
                 if chunk_intrinsics is not None:
                     all_intrinsics[idx] = chunk_intrinsics[i]
 
+        traj_camera = self._resolve_active_camera(self.traj_camera)
+        if traj_camera is None:
+            raise ValueError(
+                f"[MULTIVIEW ERROR] trajectory camera '{self.traj_camera}' was not found in "
+                f"{self.active_camera_order}"
+            )
+
+        if self.config.get('Model', {}).get('rig_calibration', False):
+            all_poses = self.apply_rig_calibration(all_poses, traj_camera)
+
         all_poses_path = os.path.join(self.output_dir, 'camera_poses_all_views.txt')
         with open(all_poses_path, 'w') as f:
             for pose in all_poses:
@@ -1064,13 +1074,6 @@ class VGGT_Long:
                     cy = intrinsic[1, 2]
                     f.write(f'{fx} {fy} {cx} {cy}\n')
             print(f"All camera intrinsics saved to {all_intrinsics_path}")
-
-        traj_camera = self._resolve_active_camera(self.traj_camera)
-        if traj_camera is None:
-            raise ValueError(
-                f"[MULTIVIEW ERROR] trajectory camera '{self.traj_camera}' was not found in "
-                f"{self.active_camera_order}"
-            )
 
         traj_indices = [
             idx for idx, meta in enumerate(self.img_meta)
@@ -1119,6 +1122,78 @@ class VGGT_Long:
                 f.write(f'{position[0]} {position[1]} {position[2]} {color[0]} {color[1]} {color[2]}\n')
 
         print(f"Trajectory visualization for camera '{traj_camera}' saved to {ply_path}")
+
+    @staticmethod
+    def _project_to_so3(matrix):
+        u, _, vt = np.linalg.svd(matrix)
+        rotation = u @ vt
+        if np.linalg.det(rotation) < 0:
+            u[:, -1] *= -1
+            rotation = u @ vt
+        return rotation
+
+    def estimate_rig_poses(self, all_poses, ref_camera):
+        if not self.is_multiview:
+            raise ValueError("Rig calibration requires multiview input.")
+
+        num_cameras = len(self.active_camera_order)
+        ref_camera_idx = self.active_camera_order.index(ref_camera)
+        if len(all_poses) % num_cameras != 0:
+            raise ValueError(
+                f"[MULTIVIEW ERROR] pose count ({len(all_poses)}) is not divisible by "
+                f"num_cameras ({num_cameras})"
+            )
+        if any(pose is None for pose in all_poses):
+            raise RuntimeError("Cannot estimate rig calibration with missing poses.")
+
+        num_timesteps = len(all_poses) // num_cameras
+        relative_poses = [[] for _ in range(num_cameras)]
+        for timestep_idx in range(num_timesteps):
+            base_idx = timestep_idx * num_cameras
+            ref_pose = all_poses[base_idx + ref_camera_idx]
+            world_to_ref = np.linalg.inv(ref_pose)
+            for camera_idx in range(num_cameras):
+                relative_poses[camera_idx].append(world_to_ref @ all_poses[base_idx + camera_idx])
+
+        rig_poses = []
+        for camera_idx, camera_relative_poses in enumerate(relative_poses):
+            if camera_idx == ref_camera_idx:
+                rig_poses.append(np.eye(4, dtype=np.float64))
+                continue
+
+            camera_relative_poses = np.asarray(camera_relative_poses, dtype=np.float64)
+            rotation_mean = self._project_to_so3(camera_relative_poses[:, :3, :3].sum(axis=0))
+            translation_mean = camera_relative_poses[:, :3, 3].mean(axis=0)
+            rig_pose = np.eye(4, dtype=np.float64)
+            rig_pose[:3, :3] = rotation_mean
+            rig_pose[:3, 3] = translation_mean
+            rig_poses.append(rig_pose)
+
+        return rig_poses
+
+    def apply_rig_calibration(self, all_poses, ref_camera):
+        rig_poses = self.estimate_rig_poses(all_poses, ref_camera)
+        num_cameras = len(self.active_camera_order)
+        ref_camera_idx = self.active_camera_order.index(ref_camera)
+        num_timesteps = len(all_poses) // num_cameras
+
+        calibrated_poses = list(all_poses)
+        for timestep_idx in range(num_timesteps):
+            base_idx = timestep_idx * num_cameras
+            ref_pose = all_poses[base_idx + ref_camera_idx]
+            for camera_idx in range(num_cameras):
+                calibrated_poses[base_idx + camera_idx] = ref_pose @ rig_poses[camera_idx]
+
+        rig_path = os.path.join(self.output_dir, 'rig_calibration.txt')
+        with open(rig_path, 'w') as f:
+            f.write(f"reference_camera: {ref_camera}\n")
+            f.write(f"camera_order: {','.join(self.active_camera_order)}\n")
+            for camera_name, rig_pose in zip(self.active_camera_order, rig_poses):
+                flat_pose = rig_pose.flatten()
+                f.write(f"{camera_name}: {' '.join([str(x) for x in flat_pose])}\n")
+        print(f"Applied rig calibration using reference camera '{ref_camera}'")
+        print(f"Rig calibration saved to {rig_path}")
+        return calibrated_poses
 
     def close(self):
         '''
