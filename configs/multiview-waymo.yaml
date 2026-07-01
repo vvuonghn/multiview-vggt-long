@@ -15,6 +15,6 @@ Model:
   loop_enable: True
   useDBoW: False
   disable_sky_mask: False
-  rig_calibration: True
+  rig_calibration: False
   delete_temp_files: True
   image_resolution: [1920,1280]
