@@ -589,6 +589,47 @@ class VGGT_Long:
 
         return point_map1, point_map2, conf1, conf2, mask
 
+    def _camera_centers_from_extrinsics(self, extrinsics):
+        if extrinsics is None:
+            return None
+        extrinsics = np.asarray(extrinsics)
+        if extrinsics.ndim != 3 or extrinsics.shape[-2:] != (4, 4):
+            raise ValueError(f"Expected extrinsics with shape (N, 4, 4), got {extrinsics.shape}")
+        return extrinsics[:, :3, 3]
+
+    def _build_overlap_pose_constraints(self, chunk_data1, chunk_data2):
+        pose_constraint_config = self.config.get("Model", {}).get("SIM3_Pose_Constraint", {})
+        if not pose_constraint_config.get("enabled", False):
+            return None, None
+        if "extrinsic" not in chunk_data1 or "extrinsic" not in chunk_data2:
+            return None, None
+
+        alignment_count = self.chunk_alignment
+        chunk2_alignment_start = self.overlap - alignment_count
+        chunk2_alignment_end = self.overlap
+        centers1 = self._camera_centers_from_extrinsics(
+            chunk_data1["extrinsic"][-alignment_count:]
+        )
+        centers2 = self._camera_centers_from_extrinsics(
+            chunk_data2["extrinsic"][chunk2_alignment_start:chunk2_alignment_end]
+        )
+        return centers1, centers2
+
+    def _build_range_pose_constraints(self, chunk_data, local_begin, local_end, loop_data, loop_begin, loop_end):
+        pose_constraint_config = self.config.get("Model", {}).get("SIM3_Pose_Constraint", {})
+        if not pose_constraint_config.get("enabled", False):
+            return None, None
+        if "extrinsic" not in chunk_data or "extrinsic" not in loop_data:
+            return None, None
+
+        centers_chunk = self._camera_centers_from_extrinsics(
+            chunk_data["extrinsic"][local_begin:local_end]
+        )
+        centers_loop = self._camera_centers_from_extrinsics(
+            loop_data["extrinsic"][loop_begin:loop_end]
+        )
+        return centers_chunk, centers_loop
+
     def get_loop_pairs(self):
         loop_image_paths, loop_index_to_global = self._get_loop_camera_paths()
         if self.is_multiview:
@@ -817,6 +858,10 @@ class VGGT_Long:
                 chunk_data1,
                 chunk_data2,
             )
+            pose_points1, pose_points2 = self._build_overlap_pose_constraints(
+                chunk_data1,
+                chunk_data2,
+            )
 
             if self.config['Model']['Pointcloud_Save'].get('use_conf_filter', True):
                 conf_threshold = min(np.median(conf1), np.median(conf2)) * 0.1
@@ -828,7 +873,9 @@ class VGGT_Long:
                                                 conf2,
                                                 mask,
                                                 conf_threshold=conf_threshold,
-                                                config=self.config)
+                                                config=self.config,
+                                                pose_points1=pose_points1,
+                                                pose_points2=pose_points2)
             print("Estimated Scale:", s)
             print("Estimated Rotation:\n", R)
             print("Estimated Translation:", t)
@@ -865,13 +912,23 @@ class VGGT_Long:
                     mask_loop = item[1]['mask'][:chunk_a_range[1] - chunk_a_range[0]]
                     mask_a = chunk_data_a['mask'][chunk_a_rela_begin:chunk_a_rela_end]
                     mask = mask_loop.squeeze() & mask_a.squeeze()
+                pose_points_a, pose_points_loop = self._build_range_pose_constraints(
+                    chunk_data_a,
+                    chunk_a_rela_begin,
+                    chunk_a_rela_end,
+                    item[1],
+                    0,
+                    chunk_a_range[1] - chunk_a_range[0],
+                )
                 s_a, R_a, t_a = weighted_align_point_maps(point_map_a, 
                                                           conf_a, 
                                                           point_map_loop, 
                                                           conf_loop,
                                                           mask,
                                                           conf_threshold=conf_threshold,
-                                                          config=self.config)
+                                                          config=self.config,
+                                                          pose_points1=pose_points_a,
+                                                          pose_points2=pose_points_loop)
                 print("Estimated Scale:", s_a)
                 print("Estimated Rotation:\n", R_a)
                 print("Estimated Translation:", t_a)
@@ -898,13 +955,25 @@ class VGGT_Long:
                     mask_loop = item[1]['mask'][-chunk_b_range[1] + chunk_b_range[0]:]
                     mask_b = chunk_data_b['mask'][chunk_b_rela_begin:chunk_b_rela_end]
                     mask = mask_loop.squeeze() & mask_b.squeeze()
+                loop_b_len = chunk_b_range[1] - chunk_b_range[0]
+                loop_extrinsic_count = len(item[1]["extrinsic"]) if "extrinsic" in item[1] else 0
+                pose_points_b, pose_points_loop = self._build_range_pose_constraints(
+                    chunk_data_b,
+                    chunk_b_rela_begin,
+                    chunk_b_rela_end,
+                    item[1],
+                    loop_extrinsic_count - loop_b_len,
+                    loop_extrinsic_count,
+                )
                 s_b, R_b, t_b = weighted_align_point_maps(point_map_b, 
                                                           conf_b, 
                                                           point_map_loop, 
                                                           conf_loop,
                                                           mask,
                                                           conf_threshold=conf_threshold,
-                                                          config=self.config)
+                                                          config=self.config,
+                                                          pose_points1=pose_points_b,
+                                                          pose_points2=pose_points_loop)
                 print("Estimated Scale:", s_b)
                 print("Estimated Rotation:\n", R_b)
                 print("Estimated Translation:", t_b)

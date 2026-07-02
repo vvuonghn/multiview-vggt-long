@@ -917,7 +917,17 @@ def warmup_numba():
 
 
 
-def weighted_align_point_maps(point_map1, conf1, point_map2, conf2, mask, conf_threshold, config):
+def weighted_align_point_maps(
+    point_map1,
+    conf1,
+    point_map2,
+    conf2,
+    mask,
+    conf_threshold,
+    config,
+    pose_points1=None,
+    pose_points2=None,
+):
     """ point_map2 -> point_map1"""
     b1, _, _, _ = point_map1.shape
     b2, _, _, _ = point_map2.shape
@@ -955,6 +965,40 @@ def weighted_align_point_maps(point_map1, conf1, point_map2, conf2, mask, conf_t
     all_weights = np.concatenate(confidence_weights, axis=0)
 
     print(f"The number of corresponding points matched: {all_pts1.shape[0]}")
+
+    pose_constraint_config = config["Model"].get("SIM3_Pose_Constraint", {})
+    if (
+        pose_constraint_config.get("enabled", False)
+        and pose_points1 is not None
+        and pose_points2 is not None
+    ):
+        pose_points1 = np.asarray(pose_points1, dtype=all_pts1.dtype).reshape(-1, 3)
+        pose_points2 = np.asarray(pose_points2, dtype=all_pts2.dtype).reshape(-1, 3)
+        if len(pose_points1) != len(pose_points2):
+            raise ValueError(
+                "pose_points1 and pose_points2 must contain the same number of camera centers"
+            )
+        valid_pose_mask = (
+            np.isfinite(pose_points1).all(axis=1)
+            & np.isfinite(pose_points2).all(axis=1)
+        )
+        pose_points1 = pose_points1[valid_pose_mask]
+        pose_points2 = pose_points2[valid_pose_mask]
+        if len(pose_points1) > 0:
+            total_point_weight = float(np.sum(all_weights))
+            pose_total_weight_ratio = float(
+                pose_constraint_config.get("total_weight_ratio", 0.05)
+            )
+            pose_weight = total_point_weight * pose_total_weight_ratio / len(pose_points1)
+            pose_weights = np.full(len(pose_points1), pose_weight, dtype=all_weights.dtype)
+            all_pts1 = np.concatenate([all_pts1, pose_points1], axis=0)
+            all_pts2 = np.concatenate([all_pts2, pose_points2], axis=0)
+            all_weights = np.concatenate([all_weights, pose_weights], axis=0)
+            print(
+                "Added Sim(3) pose constraints: "
+                f"{len(pose_points1)} camera centers, "
+                f"total_weight_ratio={pose_total_weight_ratio:g}"
+            )
     
     if config['Model']['align_method'] == 'numba':
         s, R, t = robust_weighted_estimate_sim3_numba(all_pts2, 
@@ -984,4 +1028,3 @@ def weighted_align_point_maps(point_map1, conf1, point_map2, conf2, mask, conf_t
     print(f'Mean error: {mean_error}')
 
     return s, R, t
-

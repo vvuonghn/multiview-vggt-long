@@ -31,6 +31,13 @@ Model:
     max_iters: 5
     tol: 1e-9
 
+  SIM3_Pose_Constraint:
+    # Adds camera-center correspondences from overlap poses to Sim(3) alignment.
+    # This regularizes chunk alignment with multi-camera rig/trajectory structure
+    # while still using dense point maps as the primary signal.
+    enabled: False
+    total_weight_ratio: 0.05
+
   Pointcloud_Save:
     sample_ratio: 1.0  #0.015
     # TALO-style percentile threshold. 0.75 means keep points with confidence >= 75th percentile.
