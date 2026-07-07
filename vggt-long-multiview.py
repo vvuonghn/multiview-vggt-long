@@ -258,7 +258,12 @@ class VGGT_Long:
         self.img_meta = []
         self.is_multiview = False
         self.active_camera_order = []
-        self.camera_order = _parse_camera_order(camera_order)
+        configured_camera_order = (
+            camera_order
+            if camera_order is not None
+            else self.config.get("Model", {}).get("camera_order")
+        )
+        self.camera_order = _parse_camera_order(configured_camera_order)
         self.loop_camera = loop_camera
         self.traj_camera = traj_camera
         self.loop_index_to_global = []
@@ -389,10 +394,11 @@ class VGGT_Long:
             raise ValueError(f"[MULTIVIEW ERROR] Missing camera folders under {self.img_dir}: {missing_cameras}")
 
         self.active_camera_order = [requested_to_actual[cam] for cam in self.camera_order]
-        if len(self.active_camera_order) != 5:
+        expected_num_cameras = self.config.get("Model", {}).get("n_camera")
+        if expected_num_cameras is not None and len(self.active_camera_order) != int(expected_num_cameras):
             raise ValueError(
-                f"[MULTIVIEW ERROR] Expected exactly 5 cameras, got {len(self.active_camera_order)}: "
-                f"{self.active_camera_order}"
+                f"[MULTIVIEW ERROR] Expected {int(expected_num_cameras)} cameras from "
+                f"Model.n_camera, got {len(self.active_camera_order)}: {self.active_camera_order}"
             )
         common_stems = None
         for paths_by_stem in camera_to_images.values():
@@ -1389,17 +1395,17 @@ def copy_file(src_path, dst_dir):
 
 if __name__ == '__main__':
 
-    parser = argparse.ArgumentParser(description='VGGT-Long multiview. Reconstructs 5 views and writes FRONT-only trajectory.')
+    parser = argparse.ArgumentParser(description='VGGT-Long multiview. Reconstructs synchronized camera rigs and writes a selected trajectory camera.')
     parser.add_argument('--image_dir', type=str, required=True,
                         help='Parent image path containing 5 camera subfolders')
     parser.add_argument('--config', type=str, required=False, default='./configs/base_config.yaml',
                         help='config path')
     parser.add_argument('--camera_order', type=str, required=False,
-                        default=','.join(DEFAULT_CAMERA_ORDER),
-                        help='Comma-separated camera folder order for multiview input')
-    parser.add_argument('--loop_camera', type=str, required=False, default='FRONT',
+                        default=None,
+                        help='Comma-separated camera folder order for multiview input. Overrides Model.camera_order.')
+    parser.add_argument('--loop_camera', type=str, required=False, default=None,
                         help='Camera folder name used for loop closure detection in multiview input')
-    parser.add_argument('--traj_camera', type=str, required=False, default='FRONT',
+    parser.add_argument('--traj_camera', type=str, required=False, default=None,
                         help='Camera folder name whose poses are written to camera_poses.txt')
     parser.add_argument('--save_dir', type=str, required=False, default=None,
                         help='Directory where this run will be written. Defaults to exps/<image_dir>/<time>.')
@@ -1408,6 +1414,10 @@ if __name__ == '__main__':
     args = parser.parse_args()
 
     config = load_config(args.config)
+    model_config = config.get('Model', {})
+    camera_order = args.camera_order if args.camera_order is not None else model_config.get('camera_order')
+    loop_camera = args.loop_camera if args.loop_camera is not None else model_config.get('loop_camera', 'FRONT')
+    traj_camera = args.traj_camera if args.traj_camera is not None else model_config.get('traj_camera', 'FRONT')
     disable_sky_mask = bool(config.get('Model', {}).get('disable_sky_mask', False) or args.disable_sky_mask)
 
     image_dir = args.image_dir
@@ -1432,9 +1442,9 @@ if __name__ == '__main__':
         image_dir,
         save_dir,
         config,
-        camera_order=args.camera_order,
-        loop_camera=args.loop_camera,
-        traj_camera=args.traj_camera,
+        camera_order=camera_order,
+        loop_camera=loop_camera,
+        traj_camera=traj_camera,
         use_sky_mask=not disable_sky_mask,
     )
     vggt_long.run()

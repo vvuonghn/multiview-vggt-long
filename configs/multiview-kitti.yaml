@@ -1,0 +1,24 @@
+inherit_from: "configs/base_config.yaml"
+
+Model:
+  n_camera: 2
+  camera_order: "image_2,image_3"
+  loop_camera: "image_2"
+  traj_camera: "image_2"
+
+  # KITTI stereo has two synchronized cameras per timestamp. These values are
+  # measured in timestamps and converted to flattened image counts by
+  # vggt-long-multiview.py.
+  chunk_timesteps: 40
+  overlap_timesteps: 20
+  chunk_alignment_timesteps: 15
+
+  loop_chunk_size: 20
+  loop_enable: True
+  useDBoW: False
+  disable_sky_mask: False
+  rig_calibration: False
+  SIM3_Pose_Constraint:
+    enabled: True
+    total_weight_ratio: 0.5
+  delete_temp_files: True

@@ -8,8 +8,7 @@ data_root="data/${dataset}"
 output_root="exps/waymo-multiview"
 run_time="$(date '+%Y-%m-%d-%H-%M-%S')"
 run_root="${output_root}/${run_time}"
-camera_order="FRONT,FRONT_LEFT,FRONT_RIGHT,SIDE_LEFT,SIDE_RIGHT"
-front_camera="FRONT"
+config_path="configs/multiview-waymo.yaml"
 
 scene_ls=(
     183829460855609442
@@ -42,10 +41,7 @@ for scene in "${scene_ls[@]}"; do
             # Step 1: run 5-view reconstruction and write FRONT trajectory.
             python vggt-long-multiview.py \
                 --image_dir "${image_dir}" \
-                --config configs/multiview-waymo.yaml \
-                --camera_order "${camera_order}" \
-                --loop_camera "${front_camera}" \
-                --traj_camera "${front_camera}" \
+                --config "${config_path}" \
                 --save_dir "${scene_run_dir}" # add --disable_sky_mask here to skip sky masking
 
             # Step 2: export to TALO format.
@@ -53,8 +49,7 @@ for scene in "${scene_ls[@]}"; do
             python scripts/export_TALO.py \
                 --input_dir "${scene_run_dir}" \
                 --output_dir "${scene_run_dir}" \
-                --camera_order "${camera_order}" \
-                --front_camera "${front_camera}" \
+                --config "${config_path}" \
                 --poses_name camera_poses_all_views.txt
 
             # Step 3: run evaluation.

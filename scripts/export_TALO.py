@@ -26,6 +26,7 @@ import argparse
 from pathlib import Path
 
 import numpy as np
+import yaml
 
 
 DEFAULT_CAMERA_ORDER = ("front_left", "front", "front_right", "side_right", "side_left")
@@ -39,10 +40,38 @@ DEFAULT_TALO_CAMERA_NAMES = {
 
 
 def parse_camera_order(value: str) -> list[str]:
+    if isinstance(value, (list, tuple)):
+        cameras = [str(item).strip() for item in value if str(item).strip()]
+        if not cameras:
+            raise argparse.ArgumentTypeError("camera order must contain at least one camera")
+        return cameras
     cameras = [item.strip() for item in value.split(",") if item.strip()]
     if not cameras:
         raise argparse.ArgumentTypeError("camera order must contain at least one camera")
     return cameras
+
+
+def load_yaml_config(path: Path) -> dict:
+    with path.open("r") as f:
+        config = yaml.safe_load(f) or {}
+
+    inherit_from = config.get("inherit_from")
+    if inherit_from:
+        inherit_path = Path(inherit_from)
+        if not inherit_path.is_absolute():
+            inherit_path = Path.cwd() / inherit_path
+        base_config = load_yaml_config(inherit_path)
+        update_recursive(base_config, config)
+        return base_config
+    return config
+
+
+def update_recursive(base: dict, update: dict) -> None:
+    for key, value in update.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            update_recursive(base[key], value)
+        else:
+            base[key] = value
 
 
 def load_poses(path: Path) -> np.ndarray:
@@ -149,15 +178,21 @@ def parse_args() -> argparse.Namespace:
         help="directory to write eval files",
     )
     parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="optional config path. Uses Model.camera_order and Model.traj_camera as defaults",
+    )
+    parser.add_argument(
         "--camera_order",
         type=parse_camera_order,
-        default=list(DEFAULT_CAMERA_ORDER),
-        help="comma-separated flattened camera order used by multiview-vggt-long",
+        default=None,
+        help="comma-separated flattened camera order used by multiview-vggt-long. Overrides config",
     )
     parser.add_argument(
         "--front_camera",
-        default="front",
-        help="camera from --camera_order to export as TALO FRONT for trajectory eval",
+        default=None,
+        help="camera from --camera_order to export as TALO FRONT for trajectory eval. Overrides config",
     )
     parser.add_argument(
         "--export_all_cameras",
@@ -182,14 +217,28 @@ def main() -> None:
     input_dir = args.input_dir.expanduser().resolve()
     output_dir = args.output_dir.expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+    model_config = {}
+    if args.config is not None:
+        model_config = load_yaml_config(args.config.expanduser().resolve()).get("Model", {})
+
+    camera_order = (
+        args.camera_order
+        if args.camera_order is not None
+        else parse_camera_order(model_config.get("camera_order", DEFAULT_CAMERA_ORDER))
+    )
+    front_camera = (
+        args.front_camera
+        if args.front_camera is not None
+        else model_config.get("traj_camera", "front")
+    )
 
     poses = load_poses(input_dir / args.poses_name)
     timesteps = write_pose_npz(
         poses=poses,
         output_dir=output_dir,
-        camera_order=args.camera_order,
+        camera_order=camera_order,
         export_all_cameras=args.export_all_cameras,
-        front_camera=args.front_camera,
+        front_camera=front_camera,
     )
     point_count = write_talo_point_cloud(input_dir, output_dir, args.ply_name)
 
