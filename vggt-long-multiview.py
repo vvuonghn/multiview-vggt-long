@@ -595,6 +595,114 @@ class VGGT_Long:
 
         return point_map1, point_map2, conf1, conf2, mask
 
+    def _unproject_depth_to_world_points(self, depth_maps, extrinsics_c2w, intrinsics):
+        depth_maps = np.asarray(depth_maps)
+        if depth_maps.ndim == 4 and depth_maps.shape[-1] == 1:
+            depth_maps = depth_maps[..., 0]
+        if depth_maps.ndim != 3:
+            raise ValueError(f"Expected depth maps with shape (N, H, W), got {depth_maps.shape}")
+
+        extrinsics_c2w = np.asarray(extrinsics_c2w)
+        intrinsics = np.asarray(intrinsics)
+        if extrinsics_c2w.ndim != 3 or extrinsics_c2w.shape[-2:] != (4, 4):
+            raise ValueError(f"Expected C2W extrinsics with shape (N, 4, 4), got {extrinsics_c2w.shape}")
+        if intrinsics.ndim != 3 or intrinsics.shape[-2:] != (3, 3):
+            raise ValueError(f"Expected intrinsics with shape (N, 3, 3), got {intrinsics.shape}")
+        if len(depth_maps) != len(extrinsics_c2w) or len(depth_maps) != len(intrinsics):
+            raise ValueError("Depth maps, extrinsics, and intrinsics must have the same frame count")
+
+        n_frames, height, width = depth_maps.shape
+        ys, xs = np.meshgrid(
+            np.arange(height, dtype=np.float32),
+            np.arange(width, dtype=np.float32),
+            indexing="ij",
+        )
+        world_points = np.empty((n_frames, height, width, 3), dtype=np.float32)
+        min_depth = float(self.config.get("Model", {}).get("SIM3_Depth_Constraint", {}).get("min_depth", 1e-6))
+
+        for frame_idx in range(n_frames):
+            depth = depth_maps[frame_idx].astype(np.float32, copy=False)
+            intrinsic = intrinsics[frame_idx]
+            fx = float(intrinsic[0, 0])
+            fy = float(intrinsic[1, 1])
+            cx = float(intrinsic[0, 2])
+            cy = float(intrinsic[1, 2])
+            cam_points = np.stack(
+                [
+                    (xs - cx) * depth / fx,
+                    (ys - cy) * depth / fy,
+                    depth,
+                ],
+                axis=-1,
+            )
+            c2w = extrinsics_c2w[frame_idx]
+            world_points[frame_idx] = cam_points @ c2w[:3, :3].T + c2w[:3, 3]
+            invalid = (~np.isfinite(depth)) | (depth <= min_depth)
+            world_points[frame_idx][invalid] = np.nan
+
+        return world_points
+
+    def _build_depth_constraints(self, chunk_data, begin, end):
+        depth_constraint_config = self.config.get("Model", {}).get("SIM3_Depth_Constraint", {})
+        if not depth_constraint_config.get("enabled", False):
+            return None, None
+        required_keys = ("depth", "extrinsic", "intrinsic")
+        if any(key not in chunk_data or chunk_data[key] is None for key in required_keys):
+            return None, None
+
+        depth = np.asarray(chunk_data["depth"])[begin:end]
+        depth_points = self._unproject_depth_to_world_points(
+            depth,
+            np.asarray(chunk_data["extrinsic"])[begin:end],
+            np.asarray(chunk_data["intrinsic"])[begin:end],
+        )
+
+        depth_conf = chunk_data.get("depth_conf")
+        if depth_conf is None:
+            depth_conf = np.ones(depth_points.shape[:-1], dtype=np.float32)
+        else:
+            depth_conf = np.asarray(depth_conf)[begin:end]
+            if depth_conf.ndim == 4 and depth_conf.shape[-1] == 1:
+                depth_conf = depth_conf[..., 0]
+
+        depth_maps = depth
+        if depth_maps.ndim == 4 and depth_maps.shape[-1] == 1:
+            depth_maps = depth_maps[..., 0]
+        valid_depth = np.isfinite(depth_maps) & (
+            depth_maps > float(depth_constraint_config.get("min_depth", 1e-6))
+        )
+        depth_conf = depth_conf.astype(np.float32, copy=False) * valid_depth.astype(np.float32)
+        return depth_points, depth_conf
+
+    def _build_overlap_depth_constraints(self, chunk_data1, chunk_data2):
+        alignment_count = self.chunk_alignment
+        chunk2_alignment_start = self.overlap - alignment_count
+        chunk2_alignment_end = self.overlap
+        depth_points1, depth_conf1 = self._build_depth_constraints(
+            chunk_data1,
+            len(chunk_data1["world_points"]) - alignment_count,
+            len(chunk_data1["world_points"]),
+        )
+        depth_points2, depth_conf2 = self._build_depth_constraints(
+            chunk_data2,
+            chunk2_alignment_start,
+            chunk2_alignment_end,
+        )
+        return depth_points1, depth_conf1, depth_points2, depth_conf2
+
+    def _build_range_depth_constraints(self, chunk_data, local_begin, local_end, loop_data, loop_begin, loop_end):
+        depth_points_chunk, depth_conf_chunk = self._build_depth_constraints(
+            chunk_data,
+            local_begin,
+            local_end,
+        )
+        depth_points_loop, depth_conf_loop = self._build_depth_constraints(
+            loop_data,
+            loop_begin,
+            loop_end,
+        )
+        return depth_points_chunk, depth_conf_chunk, depth_points_loop, depth_conf_loop
+
     def _camera_centers_from_extrinsics(self, extrinsics):
         if extrinsics is None:
             return None
@@ -868,6 +976,10 @@ class VGGT_Long:
                 chunk_data1,
                 chunk_data2,
             )
+            depth_points1, depth_conf1, depth_points2, depth_conf2 = self._build_overlap_depth_constraints(
+                chunk_data1,
+                chunk_data2,
+            )
 
             if self.config['Model']['Pointcloud_Save'].get('use_conf_filter', True):
                 conf_threshold = min(np.median(conf1), np.median(conf2)) * 0.1
@@ -881,7 +993,12 @@ class VGGT_Long:
                                                 conf_threshold=conf_threshold,
                                                 config=self.config,
                                                 pose_points1=pose_points1,
-                                                pose_points2=pose_points2)
+                                                pose_points2=pose_points2,
+                                                depth_point_map1=depth_points1,
+                                                depth_conf1=depth_conf1,
+                                                depth_point_map2=depth_points2,
+                                                depth_conf2=depth_conf2,
+                                                depth_mask=mask)
             print("Estimated Scale:", s)
             print("Estimated Rotation:\n", R)
             print("Estimated Translation:", t)
@@ -926,6 +1043,14 @@ class VGGT_Long:
                     0,
                     chunk_a_range[1] - chunk_a_range[0],
                 )
+                depth_points_a, depth_conf_a, depth_points_loop, depth_conf_loop = self._build_range_depth_constraints(
+                    chunk_data_a,
+                    chunk_a_rela_begin,
+                    chunk_a_rela_end,
+                    item[1],
+                    0,
+                    chunk_a_range[1] - chunk_a_range[0],
+                )
                 s_a, R_a, t_a = weighted_align_point_maps(point_map_a, 
                                                           conf_a, 
                                                           point_map_loop, 
@@ -934,7 +1059,12 @@ class VGGT_Long:
                                                           conf_threshold=conf_threshold,
                                                           config=self.config,
                                                           pose_points1=pose_points_a,
-                                                          pose_points2=pose_points_loop)
+                                                          pose_points2=pose_points_loop,
+                                                          depth_point_map1=depth_points_a,
+                                                          depth_conf1=depth_conf_a,
+                                                          depth_point_map2=depth_points_loop,
+                                                          depth_conf2=depth_conf_loop,
+                                                          depth_mask=mask)
                 print("Estimated Scale:", s_a)
                 print("Estimated Rotation:\n", R_a)
                 print("Estimated Translation:", t_a)
@@ -971,6 +1101,14 @@ class VGGT_Long:
                     loop_extrinsic_count - loop_b_len,
                     loop_extrinsic_count,
                 )
+                depth_points_b, depth_conf_b, depth_points_loop, depth_conf_loop = self._build_range_depth_constraints(
+                    chunk_data_b,
+                    chunk_b_rela_begin,
+                    chunk_b_rela_end,
+                    item[1],
+                    loop_extrinsic_count - loop_b_len,
+                    loop_extrinsic_count,
+                )
                 s_b, R_b, t_b = weighted_align_point_maps(point_map_b, 
                                                           conf_b, 
                                                           point_map_loop, 
@@ -979,7 +1117,12 @@ class VGGT_Long:
                                                           conf_threshold=conf_threshold,
                                                           config=self.config,
                                                           pose_points1=pose_points_b,
-                                                          pose_points2=pose_points_loop)
+                                                          pose_points2=pose_points_loop,
+                                                          depth_point_map1=depth_points_b,
+                                                          depth_conf1=depth_conf_b,
+                                                          depth_point_map2=depth_points_loop,
+                                                          depth_conf2=depth_conf_loop,
+                                                          depth_mask=mask)
                 print("Estimated Scale:", s_b)
                 print("Estimated Rotation:\n", R_b)
                 print("Estimated Translation:", t_b)

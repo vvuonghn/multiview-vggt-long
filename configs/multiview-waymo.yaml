@@ -20,5 +20,12 @@ Model:
   SIM3_Pose_Constraint:
     enabled: True
     total_weight_ratio: 0.5
+  SIM3_Depth_Constraint:
+    enabled: True
+    total_weight_ratio: 0.25
+    conf_threshold: 0.0
+    min_depth: 1e-6
+    max_points: 200000
+    seed: 42
   delete_temp_files: True
   image_resolution: [1920,1280]

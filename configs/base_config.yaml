@@ -38,6 +38,16 @@ Model:
     enabled: False
     total_weight_ratio: 0.05
 
+  SIM3_Depth_Constraint:
+    # Adds depth-map unprojected correspondences from the overlap window to
+    # regularize Sim(3) alignment with the model depth head.
+    enabled: False
+    total_weight_ratio: 0.25
+    conf_threshold: 0.0
+    min_depth: 1e-6
+    max_points: 200000
+    seed: 42
+
   Pointcloud_Save:
     sample_ratio: 1.0  #0.015
     # TALO-style percentile threshold. 0.75 means keep points with confidence >= 75th percentile.

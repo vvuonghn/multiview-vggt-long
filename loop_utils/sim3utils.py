@@ -927,6 +927,11 @@ def weighted_align_point_maps(
     config,
     pose_points1=None,
     pose_points2=None,
+    depth_point_map1=None,
+    depth_conf1=None,
+    depth_point_map2=None,
+    depth_conf2=None,
+    depth_mask=None,
 ):
     """ point_map2 -> point_map1"""
     b1, _, _, _ = point_map1.shape
@@ -936,13 +941,27 @@ def weighted_align_point_maps(
     aligned_points1 = []
     aligned_points2 = []
     confidence_weights = []
+    alignment_mask = None
+    if mask is not None:
+        alignment_mask = np.asarray(mask).astype(bool)
+        if alignment_mask.ndim == 2:
+            alignment_mask = alignment_mask[None]
+        elif alignment_mask.ndim == 4 and alignment_mask.shape[-1] == 1:
+            alignment_mask = alignment_mask[..., 0]
+    depth_alignment_mask = alignment_mask
+    if depth_mask is not None and depth_alignment_mask is None:
+        depth_alignment_mask = np.asarray(depth_mask).astype(bool)
+        if depth_alignment_mask.ndim == 2:
+            depth_alignment_mask = depth_alignment_mask[None]
+        elif depth_alignment_mask.ndim == 4 and depth_alignment_mask.shape[-1] == 1:
+            depth_alignment_mask = depth_alignment_mask[..., 0]
 
     for i in range(b):
         mask1 = conf1[i] > conf_threshold
         mask2 = conf2[i] > conf_threshold
         valid_mask = mask1 & mask2
-        if mask is not None:
-            valid_mask =valid_mask & mask[i].squeeze()
+        if alignment_mask is not None:
+            valid_mask = valid_mask & alignment_mask[i].squeeze()
 
         idx = np.where(valid_mask)
         if len(idx[0]) == 0:
@@ -965,6 +984,79 @@ def weighted_align_point_maps(
     all_weights = np.concatenate(confidence_weights, axis=0)
 
     print(f"The number of corresponding points matched: {all_pts1.shape[0]}")
+
+    depth_constraint_config = config["Model"].get("SIM3_Depth_Constraint", {})
+    if (
+        depth_constraint_config.get("enabled", False)
+        and depth_point_map1 is not None
+        and depth_point_map2 is not None
+    ):
+        depth_pts1 = []
+        depth_pts2 = []
+        depth_weights = []
+        depth_point_map1 = np.asarray(depth_point_map1)
+        depth_point_map2 = np.asarray(depth_point_map2)
+        if depth_conf1 is None:
+            depth_conf1 = np.ones(depth_point_map1.shape[:-1], dtype=all_weights.dtype)
+        if depth_conf2 is None:
+            depth_conf2 = np.ones(depth_point_map2.shape[:-1], dtype=all_weights.dtype)
+        depth_conf1 = np.asarray(depth_conf1)
+        depth_conf2 = np.asarray(depth_conf2)
+
+        db = min(depth_point_map1.shape[0], depth_point_map2.shape[0])
+        dh = min(depth_point_map1.shape[1], depth_point_map2.shape[1])
+        dw = min(depth_point_map1.shape[2], depth_point_map2.shape[2])
+        depth_conf_threshold = float(depth_constraint_config.get("conf_threshold", 0.0))
+        for i in range(db):
+            valid_mask = (
+                (depth_conf1[i, :dh, :dw] > depth_conf_threshold)
+                & (depth_conf2[i, :dh, :dw] > depth_conf_threshold)
+            )
+            if depth_alignment_mask is not None:
+                valid_mask = valid_mask & depth_alignment_mask[i, :dh, :dw].squeeze()
+            pts1 = depth_point_map1[i, :dh, :dw]
+            pts2 = depth_point_map2[i, :dh, :dw]
+            finite_mask = np.isfinite(pts1).all(axis=-1) & np.isfinite(pts2).all(axis=-1)
+            valid_mask = valid_mask & finite_mask
+
+            idx = np.where(valid_mask)
+            if len(idx[0]) == 0:
+                continue
+
+            depth_pts1.append(pts1[idx])
+            depth_pts2.append(pts2[idx])
+            depth_weights.append(np.sqrt(depth_conf1[i, :dh, :dw][idx] * depth_conf2[i, :dh, :dw][idx]))
+
+        if len(depth_pts1) > 0:
+            depth_pts1 = np.concatenate(depth_pts1, axis=0)
+            depth_pts2 = np.concatenate(depth_pts2, axis=0)
+            depth_weights = np.concatenate(depth_weights, axis=0).astype(all_weights.dtype, copy=False)
+
+            max_points = int(depth_constraint_config.get("max_points", 200000))
+            if max_points > 0 and len(depth_pts1) > max_points:
+                rng = np.random.default_rng(int(depth_constraint_config.get("seed", 42)))
+                keep_idx = rng.choice(len(depth_pts1), size=max_points, replace=False)
+                depth_pts1 = depth_pts1[keep_idx]
+                depth_pts2 = depth_pts2[keep_idx]
+                depth_weights = depth_weights[keep_idx]
+
+            depth_weight_sum = float(np.sum(depth_weights))
+            if depth_weight_sum > 1e-12:
+                total_point_weight = float(np.sum(all_weights))
+                depth_total_weight_ratio = float(
+                    depth_constraint_config.get("total_weight_ratio", 0.25)
+                )
+                depth_weights = depth_weights * (
+                    total_point_weight * depth_total_weight_ratio / depth_weight_sum
+                )
+                all_pts1 = np.concatenate([all_pts1, depth_pts1], axis=0)
+                all_pts2 = np.concatenate([all_pts2, depth_pts2], axis=0)
+                all_weights = np.concatenate([all_weights, depth_weights], axis=0)
+                print(
+                    "Added Sim(3) depth constraints: "
+                    f"{len(depth_pts1)} depth points, "
+                    f"total_weight_ratio={depth_total_weight_ratio:g}"
+                )
 
     pose_constraint_config = config["Model"].get("SIM3_Pose_Constraint", {})
     if (
