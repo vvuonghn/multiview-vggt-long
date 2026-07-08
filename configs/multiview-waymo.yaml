@@ -19,10 +19,10 @@ Model:
   rig_calibration: False
   SIM3_Pose_Constraint:
     enabled: True
-    total_weight_ratio: 0.5
+    total_weight_ratio: 1.0
   SIM3_Depth_Constraint:
     enabled: True
-    total_weight_ratio: 0.25
+    total_weight_ratio: 1.0
     conf_threshold: 0.0
     min_depth: 1e-6
     max_points: 200000
