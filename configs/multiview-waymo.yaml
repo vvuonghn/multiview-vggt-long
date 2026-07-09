@@ -16,16 +16,16 @@ Model:
   loop_enable: True
   useDBoW: False
   disable_sky_mask: False
-  rig_calibration: False
-  SIM3_Pose_Constraint:
-    enabled: True
-    total_weight_ratio: 1.0
-  SIM3_Depth_Constraint:
-    enabled: True
-    total_weight_ratio: 1.0
-    conf_threshold: 0.0
-    min_depth: 1e-6
-    max_points: 200000
-    seed: 42
+  sim3_constraint:
+    point_cloud:
+      weight: 0.4
+    camera_pose:
+      weight: 0.3
+    deep:
+      weight: 0.3
+      conf_threshold: 0.0
+      min_depth: 1e-6
+      max_points: 200000
+      seed: 42
   delete_temp_files: True
   image_resolution: [1920,1280]

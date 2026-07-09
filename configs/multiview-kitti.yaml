@@ -17,8 +17,11 @@ Model:
   loop_enable: True
   useDBoW: False
   disable_sky_mask: False
-  rig_calibration: False
-  SIM3_Pose_Constraint:
-    enabled: True
-    total_weight_ratio: 0.5
+  sim3_constraint:
+    point_cloud:
+      weight: 0.7
+    camera_pose:
+      weight: 0.3
+    deep:
+      weight: 0.0
   delete_temp_files: True

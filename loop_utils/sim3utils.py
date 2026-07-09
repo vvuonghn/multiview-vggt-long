@@ -915,6 +915,24 @@ def warmup_numba():
 # ===== Speed Up End =====
 
 
+def get_sim3_constraint_config(config):
+    sim3_constraint = config["Model"].get("sim3_constraint", {})
+    weights = {
+        "point_cloud": float(sim3_constraint.get("point_cloud", {}).get("weight", 0.0)),
+        "camera_pose": float(sim3_constraint.get("camera_pose", {}).get("weight", 0.0)),
+        "deep": float(sim3_constraint.get("deep", {}).get("weight", 0.0)),
+    }
+    if any(weight < 0.0 for weight in weights.values()):
+        raise ValueError(f"Model.sim3_constraint weights must be non-negative, got {weights}")
+    total_weight = sum(weights.values())
+    if not np.isclose(total_weight, 1.0, rtol=0.0, atol=1e-6):
+        raise ValueError(
+            "Model.sim3_constraint weights must sum to 1.0, got "
+            f"{total_weight:g} from {weights}"
+        )
+    return sim3_constraint, weights
+
+
 
 
 def weighted_align_point_maps(
@@ -981,13 +999,25 @@ def weighted_align_point_maps(
 
     all_pts1 = np.concatenate(aligned_points1, axis=0)
     all_pts2 = np.concatenate(aligned_points2, axis=0)
-    all_weights = np.concatenate(confidence_weights, axis=0)
+    point_weights = np.concatenate(confidence_weights, axis=0)
+    sim3_constraint, constraint_weights = get_sim3_constraint_config(config)
+    point_cloud_weight = constraint_weights["point_cloud"]
+    base_point_weight_sum = float(np.sum(point_weights))
+    if base_point_weight_sum <= 1e-12:
+        raise ValueError("Point-cloud correspondence weights must have positive total weight")
+    all_weights = point_weights * point_cloud_weight
 
     print(f"The number of corresponding points matched: {all_pts1.shape[0]}")
+    print(
+        "Sim(3) constraint weights: "
+        f"point_cloud={constraint_weights['point_cloud']:g}, "
+        f"camera_pose={constraint_weights['camera_pose']:g}, "
+        f"deep={constraint_weights['deep']:g}"
+    )
 
-    depth_constraint_config = config["Model"].get("SIM3_Depth_Constraint", {})
+    depth_constraint_config = sim3_constraint.get("deep", {})
     if (
-        depth_constraint_config.get("enabled", False)
+        constraint_weights["deep"] > 0.0
         and depth_point_map1 is not None
         and depth_point_map2 is not None
     ):
@@ -1042,12 +1072,9 @@ def weighted_align_point_maps(
 
             depth_weight_sum = float(np.sum(depth_weights))
             if depth_weight_sum > 1e-12:
-                total_point_weight = float(np.sum(all_weights))
-                depth_total_weight_ratio = float(
-                    depth_constraint_config.get("total_weight_ratio", 0.25)
-                )
+                depth_weight = constraint_weights["deep"]
                 depth_weights = depth_weights * (
-                    total_point_weight * depth_total_weight_ratio / depth_weight_sum
+                    base_point_weight_sum * depth_weight / depth_weight_sum
                 )
                 all_pts1 = np.concatenate([all_pts1, depth_pts1], axis=0)
                 all_pts2 = np.concatenate([all_pts2, depth_pts2], axis=0)
@@ -1055,12 +1082,11 @@ def weighted_align_point_maps(
                 print(
                     "Added Sim(3) depth constraints: "
                     f"{len(depth_pts1)} depth points, "
-                    f"total_weight_ratio={depth_total_weight_ratio:g}"
+                    f"weight={depth_weight:g}"
                 )
 
-    pose_constraint_config = config["Model"].get("SIM3_Pose_Constraint", {})
     if (
-        pose_constraint_config.get("enabled", False)
+        constraint_weights["camera_pose"] > 0.0
         and pose_points1 is not None
         and pose_points2 is not None
     ):
@@ -1077,19 +1103,16 @@ def weighted_align_point_maps(
         pose_points1 = pose_points1[valid_pose_mask]
         pose_points2 = pose_points2[valid_pose_mask]
         if len(pose_points1) > 0:
-            total_point_weight = float(np.sum(all_weights))
-            pose_total_weight_ratio = float(
-                pose_constraint_config.get("total_weight_ratio", 0.05)
-            )
-            pose_weight = total_point_weight * pose_total_weight_ratio / len(pose_points1)
-            pose_weights = np.full(len(pose_points1), pose_weight, dtype=all_weights.dtype)
+            camera_pose_weight = constraint_weights["camera_pose"]
+            pose_weight_per_point = base_point_weight_sum * camera_pose_weight / len(pose_points1)
+            pose_weights = np.full(len(pose_points1), pose_weight_per_point, dtype=all_weights.dtype)
             all_pts1 = np.concatenate([all_pts1, pose_points1], axis=0)
             all_pts2 = np.concatenate([all_pts2, pose_points2], axis=0)
             all_weights = np.concatenate([all_weights, pose_weights], axis=0)
             print(
                 "Added Sim(3) pose constraints: "
                 f"{len(pose_points1)} camera centers, "
-                f"total_weight_ratio={pose_total_weight_ratio:g}"
+                f"weight={camera_pose_weight:g}"
             )
     
     if config['Model']['align_method'] == 'numba':
