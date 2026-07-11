@@ -1,19 +1,32 @@
 inherit_from: "configs/base_config.yaml"
 
 Model:
+  n_camera: 5
+  camera_order: "FRONT,FRONT_LEFT,FRONT_RIGHT,SIDE_LEFT,SIDE_RIGHT"
+  loop_camera: "FRONT"
+  traj_camera: "FRONT"
   # For multiview-vggt-long.py, these are measured in synchronized timestamps.
   # The script multiplies by the number of selected cameras.
   chunk_timesteps: 12
   overlap_timesteps: 6
   chunk_alignment_timesteps: 4
-  # Flattened-image fallback for scripts that do not understand *_timesteps.
-  chunk_size: 60
-  overlap: 30
+  chunk_batch_size: 2
   pad_to_largest_canvas: True
   # Loop detection uses only --loop_camera in multiview-vggt-long.py.
   loop_chunk_size: 20
   loop_enable: True
   useDBoW: False
   disable_sky_mask: False
+  sim3_constraint:
+    point_cloud:
+      weight: 0.3333333334
+    camera_pose:
+      weight: 0.3333333333
+    deep:
+      weight: 0.3333333334
+      conf_threshold: 0.0
+      min_depth: 1e-6
+      max_points: 200000
+      seed: 42
   delete_temp_files: True
   image_resolution: [1920,1280]

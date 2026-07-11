@@ -258,7 +258,12 @@ class VGGT_Long:
         self.img_meta = []
         self.is_multiview = False
         self.active_camera_order = []
-        self.camera_order = _parse_camera_order(camera_order)
+        configured_camera_order = (
+            camera_order
+            if camera_order is not None
+            else self.config.get("Model", {}).get("camera_order")
+        )
+        self.camera_order = _parse_camera_order(configured_camera_order)
         self.loop_camera = loop_camera
         self.traj_camera = traj_camera
         self.loop_index_to_global = []
@@ -389,10 +394,11 @@ class VGGT_Long:
             raise ValueError(f"[MULTIVIEW ERROR] Missing camera folders under {self.img_dir}: {missing_cameras}")
 
         self.active_camera_order = [requested_to_actual[cam] for cam in self.camera_order]
-        if len(self.active_camera_order) != 5:
+        expected_num_cameras = self.config.get("Model", {}).get("n_camera")
+        if expected_num_cameras is not None and len(self.active_camera_order) != int(expected_num_cameras):
             raise ValueError(
-                f"[MULTIVIEW ERROR] Expected exactly 5 cameras, got {len(self.active_camera_order)}: "
-                f"{self.active_camera_order}"
+                f"[MULTIVIEW ERROR] Expected {int(expected_num_cameras)} cameras from "
+                f"Model.n_camera, got {len(self.active_camera_order)}: {self.active_camera_order}"
             )
         common_stems = None
         for paths_by_stem in camera_to_images.values():
@@ -588,6 +594,157 @@ class VGGT_Long:
             mask = mask1.squeeze() & mask2.squeeze()
 
         return point_map1, point_map2, conf1, conf2, mask
+
+    def _unproject_depth_to_world_points(self, depth_maps, extrinsics_c2w, intrinsics):
+        depth_maps = np.asarray(depth_maps)
+        if depth_maps.ndim == 4 and depth_maps.shape[-1] == 1:
+            depth_maps = depth_maps[..., 0]
+        if depth_maps.ndim != 3:
+            raise ValueError(f"Expected depth maps with shape (N, H, W), got {depth_maps.shape}")
+
+        extrinsics_c2w = np.asarray(extrinsics_c2w)
+        intrinsics = np.asarray(intrinsics)
+        if extrinsics_c2w.ndim != 3 or extrinsics_c2w.shape[-2:] != (4, 4):
+            raise ValueError(f"Expected C2W extrinsics with shape (N, 4, 4), got {extrinsics_c2w.shape}")
+        if intrinsics.ndim != 3 or intrinsics.shape[-2:] != (3, 3):
+            raise ValueError(f"Expected intrinsics with shape (N, 3, 3), got {intrinsics.shape}")
+        if len(depth_maps) != len(extrinsics_c2w) or len(depth_maps) != len(intrinsics):
+            raise ValueError("Depth maps, extrinsics, and intrinsics must have the same frame count")
+
+        n_frames, height, width = depth_maps.shape
+        ys, xs = np.meshgrid(
+            np.arange(height, dtype=np.float32),
+            np.arange(width, dtype=np.float32),
+            indexing="ij",
+        )
+        world_points = np.empty((n_frames, height, width, 3), dtype=np.float32)
+        depth_constraint_config = self.config.get("Model", {}).get("sim3_constraint", {}).get("deep", {})
+        min_depth = float(depth_constraint_config.get("min_depth", 1e-6))
+
+        for frame_idx in range(n_frames):
+            depth = depth_maps[frame_idx].astype(np.float32, copy=False)
+            intrinsic = intrinsics[frame_idx]
+            fx = float(intrinsic[0, 0])
+            fy = float(intrinsic[1, 1])
+            cx = float(intrinsic[0, 2])
+            cy = float(intrinsic[1, 2])
+            cam_points = np.stack(
+                [
+                    (xs - cx) * depth / fx,
+                    (ys - cy) * depth / fy,
+                    depth,
+                ],
+                axis=-1,
+            )
+            c2w = extrinsics_c2w[frame_idx]
+            world_points[frame_idx] = cam_points @ c2w[:3, :3].T + c2w[:3, 3]
+            invalid = (~np.isfinite(depth)) | (depth <= min_depth)
+            world_points[frame_idx][invalid] = np.nan
+
+        return world_points
+
+    def _build_depth_constraints(self, chunk_data, begin, end):
+        sim3_constraint, constraint_weights = get_sim3_constraint_config(self.config)
+        depth_constraint_config = sim3_constraint.get("deep", {})
+        if constraint_weights["deep"] <= 0.0:
+            return None, None
+        required_keys = ("depth", "extrinsic", "intrinsic")
+        if any(key not in chunk_data or chunk_data[key] is None for key in required_keys):
+            return None, None
+
+        depth = np.asarray(chunk_data["depth"])[begin:end]
+        depth_points = self._unproject_depth_to_world_points(
+            depth,
+            np.asarray(chunk_data["extrinsic"])[begin:end],
+            np.asarray(chunk_data["intrinsic"])[begin:end],
+        )
+
+        depth_conf = chunk_data.get("depth_conf")
+        if depth_conf is None:
+            depth_conf = np.ones(depth_points.shape[:-1], dtype=np.float32)
+        else:
+            depth_conf = np.asarray(depth_conf)[begin:end]
+            if depth_conf.ndim == 4 and depth_conf.shape[-1] == 1:
+                depth_conf = depth_conf[..., 0]
+
+        depth_maps = depth
+        if depth_maps.ndim == 4 and depth_maps.shape[-1] == 1:
+            depth_maps = depth_maps[..., 0]
+        valid_depth = np.isfinite(depth_maps) & (
+            depth_maps > float(depth_constraint_config.get("min_depth", 1e-6))
+        )
+        depth_conf = depth_conf.astype(np.float32, copy=False) * valid_depth.astype(np.float32)
+        return depth_points, depth_conf
+
+    def _build_overlap_depth_constraints(self, chunk_data1, chunk_data2):
+        alignment_count = self.chunk_alignment
+        chunk2_alignment_start = self.overlap - alignment_count
+        chunk2_alignment_end = self.overlap
+        depth_points1, depth_conf1 = self._build_depth_constraints(
+            chunk_data1,
+            len(chunk_data1["world_points"]) - alignment_count,
+            len(chunk_data1["world_points"]),
+        )
+        depth_points2, depth_conf2 = self._build_depth_constraints(
+            chunk_data2,
+            chunk2_alignment_start,
+            chunk2_alignment_end,
+        )
+        return depth_points1, depth_conf1, depth_points2, depth_conf2
+
+    def _build_range_depth_constraints(self, chunk_data, local_begin, local_end, loop_data, loop_begin, loop_end):
+        depth_points_chunk, depth_conf_chunk = self._build_depth_constraints(
+            chunk_data,
+            local_begin,
+            local_end,
+        )
+        depth_points_loop, depth_conf_loop = self._build_depth_constraints(
+            loop_data,
+            loop_begin,
+            loop_end,
+        )
+        return depth_points_chunk, depth_conf_chunk, depth_points_loop, depth_conf_loop
+
+    def _camera_centers_from_extrinsics(self, extrinsics):
+        if extrinsics is None:
+            return None
+        extrinsics = np.asarray(extrinsics)
+        if extrinsics.ndim != 3 or extrinsics.shape[-2:] != (4, 4):
+            raise ValueError(f"Expected extrinsics with shape (N, 4, 4), got {extrinsics.shape}")
+        return extrinsics[:, :3, 3]
+
+    def _build_overlap_pose_constraints(self, chunk_data1, chunk_data2):
+        _, constraint_weights = get_sim3_constraint_config(self.config)
+        if constraint_weights["camera_pose"] <= 0.0:
+            return None, None
+        if "extrinsic" not in chunk_data1 or "extrinsic" not in chunk_data2:
+            return None, None
+
+        alignment_count = self.chunk_alignment
+        chunk2_alignment_start = self.overlap - alignment_count
+        chunk2_alignment_end = self.overlap
+        centers1 = self._camera_centers_from_extrinsics(
+            chunk_data1["extrinsic"][-alignment_count:]
+        )
+        centers2 = self._camera_centers_from_extrinsics(
+            chunk_data2["extrinsic"][chunk2_alignment_start:chunk2_alignment_end]
+        )
+        return centers1, centers2
+
+    def _build_range_pose_constraints(self, chunk_data, local_begin, local_end, loop_data, loop_begin, loop_end):
+        _, constraint_weights = get_sim3_constraint_config(self.config)
+        if constraint_weights["camera_pose"] <= 0.0:
+            return None, None
+        if "extrinsic" not in chunk_data or "extrinsic" not in loop_data:
+            return None, None
+
+        centers_chunk = self._camera_centers_from_extrinsics(
+            chunk_data["extrinsic"][local_begin:local_end]
+        )
+        centers_loop = self._camera_centers_from_extrinsics(
+            loop_data["extrinsic"][loop_begin:loop_end]
+        )
+        return centers_chunk, centers_loop
 
     def get_loop_pairs(self):
         loop_image_paths, loop_index_to_global = self._get_loop_camera_paths()
@@ -817,6 +974,14 @@ class VGGT_Long:
                 chunk_data1,
                 chunk_data2,
             )
+            pose_points1, pose_points2 = self._build_overlap_pose_constraints(
+                chunk_data1,
+                chunk_data2,
+            )
+            depth_points1, depth_conf1, depth_points2, depth_conf2 = self._build_overlap_depth_constraints(
+                chunk_data1,
+                chunk_data2,
+            )
 
             if self.config['Model']['Pointcloud_Save'].get('use_conf_filter', True):
                 conf_threshold = min(np.median(conf1), np.median(conf2)) * 0.1
@@ -828,7 +993,14 @@ class VGGT_Long:
                                                 conf2,
                                                 mask,
                                                 conf_threshold=conf_threshold,
-                                                config=self.config)
+                                                config=self.config,
+                                                pose_points1=pose_points1,
+                                                pose_points2=pose_points2,
+                                                depth_point_map1=depth_points1,
+                                                depth_conf1=depth_conf1,
+                                                depth_point_map2=depth_points2,
+                                                depth_conf2=depth_conf2,
+                                                depth_mask=mask)
             print("Estimated Scale:", s)
             print("Estimated Rotation:\n", R)
             print("Estimated Translation:", t)
@@ -865,13 +1037,36 @@ class VGGT_Long:
                     mask_loop = item[1]['mask'][:chunk_a_range[1] - chunk_a_range[0]]
                     mask_a = chunk_data_a['mask'][chunk_a_rela_begin:chunk_a_rela_end]
                     mask = mask_loop.squeeze() & mask_a.squeeze()
+                pose_points_a, pose_points_loop = self._build_range_pose_constraints(
+                    chunk_data_a,
+                    chunk_a_rela_begin,
+                    chunk_a_rela_end,
+                    item[1],
+                    0,
+                    chunk_a_range[1] - chunk_a_range[0],
+                )
+                depth_points_a, depth_conf_a, depth_points_loop, depth_conf_loop = self._build_range_depth_constraints(
+                    chunk_data_a,
+                    chunk_a_rela_begin,
+                    chunk_a_rela_end,
+                    item[1],
+                    0,
+                    chunk_a_range[1] - chunk_a_range[0],
+                )
                 s_a, R_a, t_a = weighted_align_point_maps(point_map_a, 
                                                           conf_a, 
                                                           point_map_loop, 
                                                           conf_loop,
                                                           mask,
                                                           conf_threshold=conf_threshold,
-                                                          config=self.config)
+                                                          config=self.config,
+                                                          pose_points1=pose_points_a,
+                                                          pose_points2=pose_points_loop,
+                                                          depth_point_map1=depth_points_a,
+                                                          depth_conf1=depth_conf_a,
+                                                          depth_point_map2=depth_points_loop,
+                                                          depth_conf2=depth_conf_loop,
+                                                          depth_mask=mask)
                 print("Estimated Scale:", s_a)
                 print("Estimated Rotation:\n", R_a)
                 print("Estimated Translation:", t_a)
@@ -898,13 +1093,38 @@ class VGGT_Long:
                     mask_loop = item[1]['mask'][-chunk_b_range[1] + chunk_b_range[0]:]
                     mask_b = chunk_data_b['mask'][chunk_b_rela_begin:chunk_b_rela_end]
                     mask = mask_loop.squeeze() & mask_b.squeeze()
+                loop_b_len = chunk_b_range[1] - chunk_b_range[0]
+                loop_extrinsic_count = len(item[1]["extrinsic"]) if "extrinsic" in item[1] else 0
+                pose_points_b, pose_points_loop = self._build_range_pose_constraints(
+                    chunk_data_b,
+                    chunk_b_rela_begin,
+                    chunk_b_rela_end,
+                    item[1],
+                    loop_extrinsic_count - loop_b_len,
+                    loop_extrinsic_count,
+                )
+                depth_points_b, depth_conf_b, depth_points_loop, depth_conf_loop = self._build_range_depth_constraints(
+                    chunk_data_b,
+                    chunk_b_rela_begin,
+                    chunk_b_rela_end,
+                    item[1],
+                    loop_extrinsic_count - loop_b_len,
+                    loop_extrinsic_count,
+                )
                 s_b, R_b, t_b = weighted_align_point_maps(point_map_b, 
                                                           conf_b, 
                                                           point_map_loop, 
                                                           conf_loop,
                                                           mask,
                                                           conf_threshold=conf_threshold,
-                                                          config=self.config)
+                                                          config=self.config,
+                                                          pose_points1=pose_points_b,
+                                                          pose_points2=pose_points_loop,
+                                                          depth_point_map1=depth_points_b,
+                                                          depth_conf1=depth_conf_b,
+                                                          depth_point_map2=depth_points_loop,
+                                                          depth_conf2=depth_conf_loop,
+                                                          depth_mask=mask)
                 print("Estimated Scale:", s_b)
                 print("Estimated Rotation:\n", R_b)
                 print("Estimated Translation:", t_b)
@@ -954,7 +1174,6 @@ class VGGT_Long:
         chunk_data_first = np.load(os.path.join(self.result_unaligned_dir, "chunk_0.npy"),
                                       allow_pickle=True).item()
         np.save(os.path.join(self.result_aligned_dir, "chunk_0.npy"), chunk_data_first)
-        self.save_chunk_pointcloud(chunk_data_first, 0, self.pcd_dir)
 
         for chunk_idx in range(len(self.chunk_indices) - 1):
             print(f'Applying {chunk_idx + 1} -> {chunk_idx} (Total {len(self.chunk_indices) - 1})')
@@ -967,9 +1186,10 @@ class VGGT_Long:
 
             aligned_path = os.path.join(self.result_aligned_dir, f"chunk_{chunk_idx + 1}.npy")
             np.save(aligned_path, chunk_data)
-            self.save_chunk_pointcloud(chunk_data, chunk_idx + 1, self.pcd_dir)
 
-        self.save_camera_poses()
+        all_poses, all_intrinsics, traj_camera = self.build_aligned_camera_poses()
+        self.save_aligned_pointclouds()
+        self.save_camera_poses(all_poses, all_intrinsics, traj_camera)
         
         print('Done.')
 
@@ -996,26 +1216,7 @@ class VGGT_Long:
 
         self.process_long_sequence()
 
-    def save_camera_poses(self):
-        '''
-        Save camera poses from all chunks to txt and ply files
-        - txt file: Each line contains a 4x4 C2W matrix flattened into 16 numbers
-        - ply file: Camera poses visualized as points with different colors for each chunk
-        '''
-        chunk_colors = [
-            [255, 0, 0],  # Red
-            [0, 255, 0],  # Green
-            [0, 0, 255],  # Blue
-            [255, 255, 0],  # Yellow
-            [255, 0, 255],  # Magenta
-            [0, 255, 255],  # Cyan
-            [128, 0, 0],  # Dark Red
-            [0, 128, 0],  # Dark Green
-            [0, 0, 128],  # Dark Blue
-            [128, 128, 0],  # Olive
-        ]
-        print("Saving all camera poses to txt file...")
-
+    def build_aligned_camera_poses(self):
         all_poses = [None] * len(self.img_list)
         all_intrinsics = [None] * len(self.img_list)
 
@@ -1047,6 +1248,43 @@ class VGGT_Long:
                 if chunk_intrinsics is not None:
                     all_intrinsics[idx] = chunk_intrinsics[i]
 
+        traj_camera = self._resolve_active_camera(self.traj_camera)
+        if traj_camera is None:
+            raise ValueError(
+                f"[MULTIVIEW ERROR] trajectory camera '{self.traj_camera}' was not found in "
+                f"{self.active_camera_order}"
+            )
+
+        return all_poses, all_intrinsics, traj_camera
+
+    def save_aligned_pointclouds(self):
+        for chunk_idx in range(len(self.chunk_indices)):
+            chunk_data = np.load(
+                os.path.join(self.result_aligned_dir, f"chunk_{chunk_idx}.npy"),
+                allow_pickle=True,
+            ).item()
+            self.save_chunk_pointcloud(chunk_data, chunk_idx, self.pcd_dir)
+
+    def save_camera_poses(self, all_poses, all_intrinsics, traj_camera):
+        '''
+        Save camera poses from all chunks to txt and ply files
+        - txt file: Each line contains a 4x4 C2W matrix flattened into 16 numbers
+        - ply file: Camera poses visualized as points with different colors for each chunk
+        '''
+        chunk_colors = [
+            [255, 0, 0],  # Red
+            [0, 255, 0],  # Green
+            [0, 0, 255],  # Blue
+            [255, 255, 0],  # Yellow
+            [255, 0, 255],  # Magenta
+            [0, 255, 255],  # Cyan
+            [128, 0, 0],  # Dark Red
+            [0, 128, 0],  # Dark Green
+            [0, 0, 128],  # Dark Blue
+            [128, 128, 0],  # Olive
+        ]
+        print("Saving all camera poses to txt file...")
+
         all_poses_path = os.path.join(self.output_dir, 'camera_poses_all_views.txt')
         with open(all_poses_path, 'w') as f:
             for pose in all_poses:
@@ -1064,13 +1302,6 @@ class VGGT_Long:
                     cy = intrinsic[1, 2]
                     f.write(f'{fx} {fy} {cx} {cy}\n')
             print(f"All camera intrinsics saved to {all_intrinsics_path}")
-
-        traj_camera = self._resolve_active_camera(self.traj_camera)
-        if traj_camera is None:
-            raise ValueError(
-                f"[MULTIVIEW ERROR] trajectory camera '{self.traj_camera}' was not found in "
-                f"{self.active_camera_order}"
-            )
 
         traj_indices = [
             idx for idx, meta in enumerate(self.img_meta)
@@ -1191,17 +1422,17 @@ def copy_file(src_path, dst_dir):
 
 if __name__ == '__main__':
 
-    parser = argparse.ArgumentParser(description='VGGT-Long multiview. Reconstructs 5 views and writes FRONT-only trajectory.')
+    parser = argparse.ArgumentParser(description='VGGT-Long multiview. Reconstructs synchronized camera rigs and writes a selected trajectory camera.')
     parser.add_argument('--image_dir', type=str, required=True,
                         help='Parent image path containing 5 camera subfolders')
     parser.add_argument('--config', type=str, required=False, default='./configs/base_config.yaml',
                         help='config path')
     parser.add_argument('--camera_order', type=str, required=False,
-                        default=','.join(DEFAULT_CAMERA_ORDER),
-                        help='Comma-separated camera folder order for multiview input')
-    parser.add_argument('--loop_camera', type=str, required=False, default='FRONT',
+                        default=None,
+                        help='Comma-separated camera folder order for multiview input. Overrides Model.camera_order.')
+    parser.add_argument('--loop_camera', type=str, required=False, default=None,
                         help='Camera folder name used for loop closure detection in multiview input')
-    parser.add_argument('--traj_camera', type=str, required=False, default='FRONT',
+    parser.add_argument('--traj_camera', type=str, required=False, default=None,
                         help='Camera folder name whose poses are written to camera_poses.txt')
     parser.add_argument('--save_dir', type=str, required=False, default=None,
                         help='Directory where this run will be written. Defaults to exps/<image_dir>/<time>.')
@@ -1210,6 +1441,10 @@ if __name__ == '__main__':
     args = parser.parse_args()
 
     config = load_config(args.config)
+    model_config = config.get('Model', {})
+    camera_order = args.camera_order if args.camera_order is not None else model_config.get('camera_order')
+    loop_camera = args.loop_camera if args.loop_camera is not None else model_config.get('loop_camera', 'FRONT')
+    traj_camera = args.traj_camera if args.traj_camera is not None else model_config.get('traj_camera', 'FRONT')
     disable_sky_mask = bool(config.get('Model', {}).get('disable_sky_mask', False) or args.disable_sky_mask)
 
     image_dir = args.image_dir
@@ -1234,9 +1469,9 @@ if __name__ == '__main__':
         image_dir,
         save_dir,
         config,
-        camera_order=args.camera_order,
-        loop_camera=args.loop_camera,
-        traj_camera=args.traj_camera,
+        camera_order=camera_order,
+        loop_camera=loop_camera,
+        traj_camera=traj_camera,
         use_sky_mask=not disable_sky_mask,
     )
     vggt_long.run()

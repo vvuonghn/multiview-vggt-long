@@ -32,6 +32,9 @@ def zero_scores(metrics):
 def load_our_scores(exp_root, metric_group, metric_keys):
     scores = {}
 
+    if not exp_root.is_dir():
+        return {seq: None for seq in SEQUENCES}
+
     for seq in SEQUENCES:
         seq_dir = next(
             (
@@ -66,9 +69,8 @@ def build_our_reports(exp_root):
     )
 
 
-def build_pose_report(our_pose_report):
-    return OrderedDict([
-        ("VGGT-Long", {
+BASE_POSE_REPORT = OrderedDict([
+    ("VGGT-Long", {
         "163453191685903": (1.85, 0.36, 0.54),
         "183829460855609": (0.28, 0.20, 0.50),
         "315615587265462": (1.59, 0.38, 0.78),
@@ -94,14 +96,36 @@ def build_pose_report(our_pose_report):
         "405841035328651": (0.91, 0.19, 0.13),
         "520018670674820": (2.21, 0.40, 0.25),
         "610454533463565": (0.10, 0.07, 0.08),
-        }),
-        ("OUR", our_pose_report),
-    ])
+    }),
+    # ("Our-wo-calib", {
+    #     "163453191685903": (1.240905, 0.497189, 0.336656),
+    #     "183829460855609": (0.210614, 0.165359, 0.133650),
+    #     "315615587265462": (0.608645, 0.435550, 0.321853),
+    #     "346181117917711": (2.410756, 0.831917, 0.670198),
+    #     "405841035328651": (0.420245, 0.156432, 0.298176),
+    #     "520018670674820": (2.639140, 0.787732, 0.424908),
+    #     "610454533463565": (0.385489, 0.201267, 0.270244),
+    # }),
+    # ("Our-w-calib", {
+    #     "163453191685903": (1.154261, 0.487115, 1.688339),
+    #     "183829460855609": (0.169733, 0.141528, 0.377477),
+    #     "315615587265462": (0.671151, 0.409599, 0.908317),
+    #     "346181117917711": (3.179003, 1.982880, 1.259192),
+    #     "405841035328651": (0.421123, 0.214367, 0.626321),
+    #     "520018670674820": (2.882332, 0.871182, 1.084671),
+    #     "610454533463565": (0.297393, 0.248502, 0.811307),
+    # }),
+])
 
 
-def build_recon_report(our_recon_report):
-    return OrderedDict([
-        ("VGGT-Long", {
+def build_pose_report(our_pose_report):
+    report = OrderedDict(BASE_POSE_REPORT)
+    report["OUR"] = our_pose_report
+    return report
+
+
+BASE_RECON_REPORT = OrderedDict([
+    ("VGGT-Long", {
         "163453191685903": (0.62, 0.84, 0.73),
         "183829460855609": (0.26, 0.71, 0.49),
         "315615587265462": (0.76, 0.78, 0.77),
@@ -127,9 +151,32 @@ def build_recon_report(our_recon_report):
         "405841035328651": (0.37, 0.68, 0.52),
         "520018670674820": (0.74, 1.06, 0.90),
         "610454533463565": (0.35, 0.40, 0.37),
-        }),
-        ("OUR", our_recon_report),
-    ])
+    }),
+    # ("Our-wo-calib", {
+    #     "163453191685903": (0.439328, 0.566896, 0.503112),
+    #     "183829460855609": (0.126764, 0.722158, 0.424461),
+    #     "315615587265462": (0.588541, 0.961829, 0.775185),
+    #     "346181117917711": (1.112558, 1.402894, 1.257726),
+    #     "405841035328651": (0.250232, 0.583534, 0.416883),
+    #     "520018670674820": (0.487591, 0.814390, 0.650990),
+    #     "610454533463565": (0.312565, 0.390705, 0.351635),
+    # }),
+    # ("Our-w-calib", {
+    #     "163453191685903": (0.443710, 0.504417, 0.474063),
+    #     "183829460855609": (0.139449, 0.723781, 0.431615),
+    #     "315615587265462": (0.572571, 0.871787, 0.722179),
+    #     "346181117917711": (1.187141, 1.311461, 1.249301),
+    #     "405841035328651": (0.260871, 0.552677, 0.406774),
+    #     "520018670674820": (0.506631, 0.660668, 0.583649),
+    #     "610454533463565": (0.304398, 0.328781, 0.316590),
+    # }),
+])
+
+
+def build_recon_report(our_recon_report):
+    report = OrderedDict(BASE_RECON_REPORT)
+    report["OUR"] = our_recon_report
+    return report
 
 
 def compute_avg(scores, metrics):
@@ -315,18 +362,24 @@ def print_table(title, report, metrics, col_widths):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Print Waymo report tables.")
     parser.add_argument(
         "--exp",
         default=DEFAULT_EXP_NAME,
         help="Experiment directory name under exps/waymo-multiview/",
+    )
+    parser.add_argument(
+        "--exp_root",
+        type=Path,
+        default=None,
+        help="Experiment root containing one subdirectory per Waymo sequence.",
     )
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
-    exp_root = EXP_BASE_ROOT / args.exp
+    exp_root = args.exp_root.expanduser().resolve() if args.exp_root else EXP_BASE_ROOT / args.exp
     if not exp_root.is_dir():
         raise SystemExit(f"Experiment directory not found: {exp_root}")
 
@@ -334,6 +387,7 @@ def main():
     pose_report = build_pose_report(our_pose_report)
     recon_report = build_recon_report(our_recon_report)
     shared_col_widths = get_shared_col_widths(pose_report, recon_report)
+    print(f"OUR exp root: {exp_root}")
 
     print_table(
         title="TABLE 1: Pose / Trajectory Error Report",

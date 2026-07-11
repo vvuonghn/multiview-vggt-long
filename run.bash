@@ -8,8 +8,7 @@ data_root="data/${dataset}"
 output_root="exps/waymo-multiview"
 run_time="$(date '+%Y-%m-%d-%H-%M-%S')"
 run_root="${output_root}/${run_time}"
-camera_order="FRONT,FRONT_LEFT,FRONT_RIGHT,SIDE_LEFT,SIDE_RIGHT"
-front_camera="FRONT"
+config_path="configs/multiview-waymo.yaml"
 
 scene_ls=(
     183829460855609442
@@ -40,29 +39,52 @@ for scene in "${scene_ls[@]}"; do
             mkdir -p "${scene_run_dir}"
 
             # Step 1: run 5-view reconstruction and write FRONT trajectory.
-            python vggt-long-multiview.py \
+            # Original sequential runner:
+            # python vggt-long-multiview.py \
+            #     --image_dir "${image_dir}" \
+            #     --config "${config_path}" \
+            #     --save_dir "${scene_run_dir}" # add --disable_sky_mask here to skip sky masking
+            python vggt-long-multiview-parallel.py \
                 --image_dir "${image_dir}" \
-                --config configs/multiview-waymo.yaml \
-                --camera_order "${camera_order}" \
-                --loop_camera "${front_camera}" \
-                --traj_camera "${front_camera}" \
+                --config "${config_path}" \
                 --save_dir "${scene_run_dir}" # add --disable_sky_mask here to skip sky masking
 
-            # Step 2: export to TALO format.
-            # Use all-view poses for camera indexing, then export only FRONT for trajectory eval.
-            python scripts/export_TALO.py \
-                --input_dir "${scene_run_dir}" \
-                --output_dir "${scene_run_dir}" \
-                --camera_order "${camera_order}" \
-                --front_camera "${front_camera}" \
-                --poses_name camera_poses_all_views.txt
-
-            # Step 3: run evaluation.
-            python scripts/eval_vis_pcd_traj.py \
+            # Step 2: evaluate directly from combined_pcd.ply and camera_poses_all_views.txt.
+            python eval/eval_waymo.py \
                 --GT "${data_folder}" \
                 --pred "${scene_run_dir}" \
+                --config "${config_path}" \
                 --eval_pcd \
                 --eval_traj
+
+            #DO NOT REMOVE THE FOLLOWING COMMENTED OUT BLOCKS. They are useful for cross-checking and visualization.
+
+            # Optional cross-check: export to TALO format, then run the TALO-style eval.
+            # This should produce the same metrics as eval/eval_waymo.py when both use
+            # the same GT cache, point cloud, trajectory camera, and alignment settings.
+            #
+            # python scripts/export_TALO.py \
+            #     --input_dir "${scene_run_dir}" \
+            #     --output_dir "${scene_run_dir}" \
+            #     --config "${config_path}" \
+            #     --poses_name camera_poses_all_views.txt
+            #
+            # python scripts/eval_vis_pcd_traj.py \
+            #     --GT "${data_folder}" \
+            #     --pred "${scene_run_dir}" \
+            #     --eval_pcd \
+            #     --eval_traj
+
+            # Step 4: Visualize result.
+            # Keep --cameras in sync with Model.camera_order in "${config_path}".
+            python vis/vis_waymo.py \
+                --gt "${data_folder}" \
+                --pred "${scene_run_dir}" \
+                --cameras "FRONT,FRONT_LEFT,FRONT_RIGHT,SIDE_LEFT,SIDE_RIGHT" \
+                --pov-camera "FRONT" \
+                --pointcloud pred \
+                --pred-point-source combined_ply
+
         done
     done
 done
