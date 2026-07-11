@@ -39,7 +39,12 @@ for scene in "${scene_ls[@]}"; do
             mkdir -p "${scene_run_dir}"
 
             # Step 1: run 5-view reconstruction and write FRONT trajectory.
-            python vggt-long-multiview.py \
+            # Original sequential runner:
+            # python vggt-long-multiview.py \
+            #     --image_dir "${image_dir}" \
+            #     --config "${config_path}" \
+            #     --save_dir "${scene_run_dir}" # add --disable_sky_mask here to skip sky masking
+            python vggt-long-multiview-parallel.py \
                 --image_dir "${image_dir}" \
                 --config "${config_path}" \
                 --save_dir "${scene_run_dir}" # add --disable_sky_mask here to skip sky masking
