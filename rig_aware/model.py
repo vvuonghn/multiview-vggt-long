@@ -32,14 +32,40 @@ class RigAwareJointModel(torch.nn.Module):
         self.cx = torch.nn.Parameter(intrinsic[:, 0, 2].clone())
         self.cy = torch.nn.Parameter(intrinsic[:, 1, 2].clone())
         self.register_buffer("intrinsic_prior", torch.stack((torch.log(fx), torch.log(fy), intrinsic[:, 0, 2], intrinsic[:, 1, 2]), dim=-1))
+        self.register_buffer("chunk_log_scale_prior", torch.as_tensor(data.log_scale_init, dtype=dtype, device=device))
+        self.register_buffer("chunk_rotvec_prior", torch.as_tensor(data.chunk_rotvec_init, dtype=dtype, device=device))
+        self.register_buffer("chunk_translation_prior", torch.as_tensor(data.chunk_translation_init, dtype=dtype, device=device))
+        self.register_buffer("extrinsic_rotvec_prior", torch.as_tensor(data.extrinsic_rotvec_init, dtype=dtype, device=device))
         self.register_buffer("extrinsic_translation_prior", torch.as_tensor(data.extrinsic_translation_init, dtype=dtype, device=device))
 
         self._register_data_tensors(data, dtype, device)
 
     def _register_data_tensors(self, data, dtype, device):
-        for name in ("obs_chunk", "obs_time", "obs_camera", "point_chunk_a", "point_chunk_b", "reproj_chunk", "reproj_time", "reproj_camera"):
+        for name in (
+            "obs_chunk",
+            "obs_time",
+            "obs_camera",
+            "point_chunk_a",
+            "point_chunk_b",
+            "reproj_chunk",
+            "reproj_time",
+            "reproj_camera",
+            "loop_chunk_a",
+            "loop_chunk_b",
+        ):
             self.register_buffer(name, torch.as_tensor(getattr(data, name), dtype=torch.long, device=device))
-        for name in ("obs_rotation", "obs_center", "point_a", "point_b", "point_weight", "reproj_point", "reproj_pixel"):
+        for name in (
+            "obs_rotation",
+            "obs_center",
+            "point_a",
+            "point_b",
+            "point_weight",
+            "reproj_point",
+            "reproj_pixel",
+            "loop_log_scale",
+            "loop_rotvec",
+            "loop_translation",
+        ):
             self.register_buffer(name, torch.as_tensor(getattr(data, name), dtype=dtype, device=device))
 
     def sim3(self):
@@ -164,14 +190,65 @@ class RigAwareJointModel(torch.nn.Module):
             "reprojection_rmse": torch.sqrt(sq.mean().clamp_min(0.0)),
         }
 
+    def loop_loss(self):
+        if self.loop_chunk_a.numel() == 0 or float(self.cfg["lambda_loop"]) <= 0.0:
+            zero = torch.zeros((), dtype=self.dtype, device=self.device)
+            return {
+                "loop_translation": zero,
+                "loop_rotation": zero,
+                "loop_scale": zero,
+                "loop_translation_rmse": zero,
+                "loop_rotation_rmse": zero,
+                "loop_scale_rmse": zero,
+            }
+
+        log_scale, chunk_rotation, chunk_translation = self.sim3()
+        log_s_a = log_scale[self.loop_chunk_a]
+        log_s_b = log_scale[self.loop_chunk_b]
+        r_a = chunk_rotation[self.loop_chunk_a]
+        r_b = chunk_rotation[self.loop_chunk_b]
+        t_a = chunk_translation[self.loop_chunk_a]
+        t_b = chunk_translation[self.loop_chunk_b]
+
+        pred_log_scale = log_s_b - log_s_a
+        pred_rotation = r_b @ r_a.transpose(-1, -2)
+        pred_translation = t_b - torch.exp(pred_log_scale)[:, None] * torch.einsum(
+            "nij,nj->ni", pred_rotation, t_a
+        )
+
+        scale_sq = (pred_log_scale - self.loop_log_scale) ** 2
+        target_rotation = so3_exp(self.loop_rotvec)
+        rot_res = so3_log(target_rotation.transpose(-1, -2) @ pred_rotation)
+        rot_sq = torch.sum(rot_res ** 2, dim=-1)
+        trans_sq = torch.sum((pred_translation - self.loop_translation) ** 2, dim=-1)
+        return {
+            "loop_translation": self.robust_mean(trans_sq, float(self.cfg["sigma_loop_translation"])),
+            "loop_rotation": self.robust_mean(rot_sq, float(self.cfg["sigma_loop_rotation"])),
+            "loop_scale": self.robust_mean(scale_sq, float(self.cfg["sigma_chunk_scale"])),
+            "loop_translation_rmse": torch.sqrt(trans_sq.mean().clamp_min(0.0)),
+            "loop_rotation_rmse": torch.sqrt(rot_sq.mean().clamp_min(0.0)),
+            "loop_scale_rmse": torch.sqrt(scale_sq.mean().clamp_min(0.0)),
+        }
+
     def prior_loss(self):
         kappa = self.intrinsics()
         k_prior_sq = torch.sum((kappa - self.intrinsic_prior) ** 2, dim=-1)
+        log_scale, _, chunk_translation = self.sim3()
         _, _, _, et = self.rig()
+        chunk_scale_sq = (log_scale - self.chunk_log_scale_prior) ** 2
+        chunk_rot_sq = torch.sum((self.chunk_rotvec - self.chunk_rotvec_prior) ** 2, dim=-1)
+        chunk_trans_sq = torch.sum((chunk_translation - self.chunk_translation_prior) ** 2, dim=-1)
+        extr_rot_sq = torch.sum((self.extrinsic_rotvec - self.extrinsic_rotvec_prior) ** 2, dim=-1)
         ext_sq = torch.sum(et ** 2, dim=-1) / (float(self.cfg["sigma_rig_size"]) ** 2)
         return {
             "intrinsic_prior": k_prior_sq.mean(),
             "extrinsic_prior": ext_sq.mean(),
+            "extrinsic_rotation_prior": extr_rot_sq.mean(),
+            "chunk_prior": (
+                chunk_scale_sq / (float(self.cfg["sigma_chunk_scale"]) ** 2)
+                + chunk_rot_sq / (float(self.cfg["sigma_chunk_rotation"]) ** 2)
+                + chunk_trans_sq / (float(self.cfg["sigma_chunk_translation"]) ** 2)
+            ).mean(),
         }
 
     def forward(self):
@@ -179,12 +256,18 @@ class RigAwareJointModel(torch.nn.Module):
         losses.update(self.rig_loss())
         losses.update(self.point_loss())
         losses.update(self.reprojection_loss())
+        losses.update(self.loop_loss())
         losses.update(self.prior_loss())
         total = (
             float(self.cfg["lambda_rig_position"]) * losses["rig_position"]
             + float(self.cfg["lambda_rig_rotation"]) * losses["rig_rotation"]
             + float(self.cfg["lambda_point"]) * losses["point"]
             + float(self.cfg["lambda_reproj"]) * losses["reprojection"]
+            + float(self.cfg["lambda_loop"]) * (
+                losses["loop_translation"] + losses["loop_rotation"] + losses["loop_scale"]
+            )
+            + float(self.cfg["lambda_chunk_prior"]) * losses["chunk_prior"]
+            + float(self.cfg["lambda_extrinsic_rotation_prior"]) * losses["extrinsic_rotation_prior"]
             + float(self.cfg["lambda_intrinsic_prior"]) * losses["intrinsic_prior"]
             + float(self.cfg["lambda_extrinsic_prior"]) * losses["extrinsic_prior"]
         )
@@ -206,4 +289,3 @@ class RigAwareJointModel(torch.nn.Module):
             "extrinsic_translation": extrinsic_translation.detach().cpu().numpy(),
             "intrinsics": intr.detach().cpu().numpy(),
         }
-

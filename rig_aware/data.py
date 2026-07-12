@@ -28,6 +28,11 @@ class RigAwareData:
     reproj_camera: np.ndarray
     reproj_point: np.ndarray
     reproj_pixel: np.ndarray
+    loop_chunk_a: np.ndarray
+    loop_chunk_b: np.ndarray
+    loop_log_scale: np.ndarray
+    loop_rotvec: np.ndarray
+    loop_translation: np.ndarray
     intrinsic_init: np.ndarray
     log_scale_init: np.ndarray
     chunk_rotvec_init: np.ndarray
@@ -290,6 +295,34 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
         int(cfg["seed"]),
     )
 
+    loop_chunk_a = []
+    loop_chunk_b = []
+    loop_scales = []
+    loop_rotations = []
+    loop_translations = []
+    for chunk_idx_a, chunk_idx_b, sim3 in getattr(runner, "loop_sim3_list", []):
+        if chunk_idx_a < 0 or chunk_idx_b < 0:
+            continue
+        s_ab, r_ab, t_ab = sim3
+        loop_chunk_a.append(int(chunk_idx_a))
+        loop_chunk_b.append(int(chunk_idx_b))
+        loop_scales.append(float(s_ab))
+        loop_rotations.append(np.asarray(r_ab, dtype=np.float64))
+        loop_translations.append(np.asarray(t_ab, dtype=np.float64))
+
+    if loop_chunk_a:
+        loop_chunk_a = np.asarray(loop_chunk_a, dtype=np.int64)
+        loop_chunk_b = np.asarray(loop_chunk_b, dtype=np.int64)
+        loop_log_scale = np.log(np.asarray(loop_scales, dtype=np.float64))
+        loop_rotvec = Rotation.from_matrix(np.stack(loop_rotations, axis=0)).as_rotvec()
+        loop_translation = np.stack(loop_translations, axis=0)
+    else:
+        loop_chunk_a = np.empty(0, dtype=np.int64)
+        loop_chunk_b = np.empty(0, dtype=np.int64)
+        loop_log_scale = np.empty(0, dtype=np.float64)
+        loop_rotvec = np.empty((0, 3), dtype=np.float64)
+        loop_translation = np.empty((0, 3), dtype=np.float64)
+
     return RigAwareData(
         chunk_ranges=list(runner.chunk_indices),
         camera_order=camera_order,
@@ -310,6 +343,11 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
         reproj_camera=reproj[2],
         reproj_point=reproj[3],
         reproj_pixel=reproj[4],
+        loop_chunk_a=loop_chunk_a,
+        loop_chunk_b=loop_chunk_b,
+        loop_log_scale=loop_log_scale,
+        loop_rotvec=loop_rotvec,
+        loop_translation=loop_translation,
         intrinsic_init=_median_intrinsics(observations, camera_count),
         log_scale_init=log_scale,
         chunk_rotvec_init=chunk_rotvec,
@@ -319,4 +357,3 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
         extrinsic_rotvec_init=Rotation.from_matrix(np.stack(extr_r)).as_rotvec(),
         extrinsic_translation_init=np.stack(extr_t, axis=0),
     )
-

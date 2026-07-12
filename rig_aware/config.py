@@ -17,12 +17,20 @@ DEFAULT_RIG_AWARE_CONFIG = {
     "lambda_rig_rotation": 1.0,
     "lambda_point": 1.0,
     "lambda_reproj": 0.0,
+    "lambda_loop": 2.0,
+    "lambda_chunk_prior": 0.1,
+    "lambda_extrinsic_rotation_prior": 1e-3,
     "lambda_intrinsic_prior": 1e-4,
     "lambda_extrinsic_prior": 1e-4,
     "sigma_position": 1.0,
     "sigma_rotation": 0.05,
     "sigma_point": 1.0,
     "sigma_pixel": 4.0,
+    "sigma_loop_translation": 1.0,
+    "sigma_loop_rotation": 0.05,
+    "sigma_chunk_translation": 1.0,
+    "sigma_chunk_rotation": 0.05,
+    "sigma_chunk_scale": 0.1,
     "sigma_rig_size": 10.0,
     "min_depth": 1e-6,
 }
@@ -32,4 +40,3 @@ def get_rig_aware_config(config):
     out = deepcopy(DEFAULT_RIG_AWARE_CONFIG)
     out.update(config.get("Model", {}).get("rig_aware", {}))
     return out
-
