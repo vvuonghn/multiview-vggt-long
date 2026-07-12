@@ -43,6 +43,31 @@ Model:
       max_points: 200000
       seed: 42
 
+  rig_aware:
+    enable: false
+    reference_camera: null
+    max_iterations: 300
+    learning_rate: 0.03
+    device: "cuda"
+    dtype: "float32"
+    print_every: 25
+    point_edges_per_pair: 20000
+    reproj_points_per_frame: 256
+    seed: 42
+    robust_loss: "cauchy"
+    lambda_rig_position: 1.0
+    lambda_rig_rotation: 1.0
+    lambda_point: 1.0
+    lambda_reproj: 0.0
+    lambda_intrinsic_prior: 0.0001
+    lambda_extrinsic_prior: 0.0001
+    sigma_position: 1.0
+    sigma_rotation: 0.05
+    sigma_point: 1.0
+    sigma_pixel: 4.0
+    sigma_rig_size: 10.0
+    min_depth: 0.000001
+
   Pointcloud_Save:
     sample_ratio: 1.0  #0.015
     # TALO-style percentile threshold. 0.75 means keep points with confidence >= 75th percentile.

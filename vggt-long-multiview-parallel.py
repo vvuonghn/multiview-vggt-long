@@ -37,6 +37,7 @@ import numpy as np
 
 from loop_utils.sim3loop import Sim3LoopOptimizer
 from loop_utils.sim3utils import *
+from rig_aware.optimizer import optimize_rig_aware_from_runner
 from datetime import datetime
 
 from PIL import Image
@@ -1321,8 +1322,13 @@ class VGGT_Long:
             plt.savefig(save_path, dpi=300, bbox_inches='tight')
             plt.close()
 
+        rig_aware_result = optimize_rig_aware_from_runner(self, self.sim3_list)
+
         print('Apply alignment')
-        self.sim3_list = accumulate_sim3_transforms(self.sim3_list)
+        if rig_aware_result is not None:
+            self.sim3_list = rig_aware_result["absolute_sim3"][1:]
+        else:
+            self.sim3_list = accumulate_sim3_transforms(self.sim3_list)
 
         chunk_data_first = np.load(os.path.join(self.result_unaligned_dir, "chunk_0.npy"),
                                       allow_pickle=True).item()

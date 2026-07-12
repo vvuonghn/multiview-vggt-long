@@ -1,0 +1,209 @@
+import torch
+
+from rig_aware.lie import so3_exp, so3_log, transform_points
+
+
+class RigAwareJointModel(torch.nn.Module):
+    def __init__(self, data, cfg, device):
+        super().__init__()
+        self.data = data
+        self.cfg = cfg
+        self.device = device
+        self.ref_camera_idx = data.camera_order.index(data.reference_camera)
+
+        dtype = torch.float64 if cfg.get("dtype") == "float64" else torch.float32
+        self.dtype = dtype
+
+        self.chunk_log_scale = torch.nn.Parameter(torch.as_tensor(data.log_scale_init, dtype=dtype, device=device))
+        self.chunk_rotvec = torch.nn.Parameter(torch.as_tensor(data.chunk_rotvec_init, dtype=dtype, device=device))
+        self.chunk_translation = torch.nn.Parameter(torch.as_tensor(data.chunk_translation_init, dtype=dtype, device=device))
+        self.body_rotvec = torch.nn.Parameter(torch.as_tensor(data.body_rotvec_init, dtype=dtype, device=device))
+        self.body_center = torch.nn.Parameter(torch.as_tensor(data.body_center_init, dtype=dtype, device=device))
+        self.extrinsic_rotvec = torch.nn.Parameter(torch.as_tensor(data.extrinsic_rotvec_init, dtype=dtype, device=device))
+        self.extrinsic_translation = torch.nn.Parameter(
+            torch.as_tensor(data.extrinsic_translation_init, dtype=dtype, device=device)
+        )
+
+        intrinsic = torch.as_tensor(data.intrinsic_init, dtype=dtype, device=device)
+        fx = intrinsic[:, 0, 0].clamp_min(1e-6)
+        fy = intrinsic[:, 1, 1].clamp_min(1e-6)
+        self.log_fx = torch.nn.Parameter(torch.log(fx))
+        self.log_fy = torch.nn.Parameter(torch.log(fy))
+        self.cx = torch.nn.Parameter(intrinsic[:, 0, 2].clone())
+        self.cy = torch.nn.Parameter(intrinsic[:, 1, 2].clone())
+        self.register_buffer("intrinsic_prior", torch.stack((torch.log(fx), torch.log(fy), intrinsic[:, 0, 2], intrinsic[:, 1, 2]), dim=-1))
+        self.register_buffer("extrinsic_translation_prior", torch.as_tensor(data.extrinsic_translation_init, dtype=dtype, device=device))
+
+        self._register_data_tensors(data, dtype, device)
+
+    def _register_data_tensors(self, data, dtype, device):
+        for name in ("obs_chunk", "obs_time", "obs_camera", "point_chunk_a", "point_chunk_b", "reproj_chunk", "reproj_time", "reproj_camera"):
+            self.register_buffer(name, torch.as_tensor(getattr(data, name), dtype=torch.long, device=device))
+        for name in ("obs_rotation", "obs_center", "point_a", "point_b", "point_weight", "reproj_point", "reproj_pixel"):
+            self.register_buffer(name, torch.as_tensor(getattr(data, name), dtype=dtype, device=device))
+
+    def sim3(self):
+        chunk_count = self.chunk_log_scale.shape[0]
+        fixed_log_scale = self.chunk_log_scale.clone()
+        fixed_rotvec = self.chunk_rotvec.clone()
+        fixed_translation = self.chunk_translation.clone()
+        fixed_log_scale[0] = 0.0
+        fixed_rotvec[0] = 0.0
+        fixed_translation[0] = 0.0
+        return fixed_log_scale, so3_exp(fixed_rotvec), fixed_translation
+
+    def rig(self):
+        body_rotation = so3_exp(self.body_rotvec)
+        extrinsic_rotvec = self.extrinsic_rotvec.clone()
+        extrinsic_translation = self.extrinsic_translation.clone()
+        extrinsic_rotvec[self.ref_camera_idx] = 0.0
+        extrinsic_translation[self.ref_camera_idx] = 0.0
+        return body_rotation, self.body_center, so3_exp(extrinsic_rotvec), extrinsic_translation
+
+    def intrinsics(self):
+        return torch.stack((self.log_fx, self.log_fy, self.cx, self.cy), dim=-1)
+
+    def robust_mean(self, squared_norm, sigma, weight=None):
+        normalized = squared_norm / (sigma * sigma)
+        if self.cfg.get("robust_loss", "cauchy") == "huber":
+            delta = 1.0
+            r = torch.sqrt(normalized + 1e-12)
+            loss = torch.where(r <= delta, 0.5 * normalized, delta * (r - 0.5 * delta))
+        else:
+            loss = torch.log1p(normalized)
+        if weight is not None:
+            loss = loss * weight
+            return loss.sum() / weight.sum().clamp_min(1e-12)
+        return loss.mean() if loss.numel() else torch.zeros((), dtype=self.dtype, device=self.device)
+
+    def rig_loss(self):
+        log_scale, chunk_rotation, chunk_translation = self.sim3()
+        body_rotation, body_center, extrinsic_rotation, extrinsic_translation = self.rig()
+
+        cr = chunk_rotation[self.obs_chunk]
+        ls = log_scale[self.obs_chunk]
+        ct = chunk_translation[self.obs_chunk]
+        pred_rotation = cr @ self.obs_rotation
+        pred_center = torch.exp(ls)[:, None] * torch.einsum("nij,nj->ni", cr, self.obs_center) + ct
+
+        br = body_rotation[self.obs_time]
+        bc = body_center[self.obs_time]
+        er = extrinsic_rotation[self.obs_camera]
+        et = extrinsic_translation[self.obs_camera]
+        rig_rotation = br @ er
+        rig_center = bc + torch.einsum("nij,nj->ni", br, et)
+
+        pos_sq = torch.sum((pred_center - rig_center) ** 2, dim=-1)
+        rot_res = so3_log(rig_rotation.transpose(-1, -2) @ pred_rotation)
+        rot_sq = torch.sum(rot_res ** 2, dim=-1)
+        return {
+            "rig_position": self.robust_mean(pos_sq, float(self.cfg["sigma_position"])),
+            "rig_rotation": self.robust_mean(rot_sq, float(self.cfg["sigma_rotation"])),
+            "rig_position_rmse": torch.sqrt(pos_sq.mean().clamp_min(0.0)),
+            "rig_rotation_rmse": torch.sqrt(rot_sq.mean().clamp_min(0.0)),
+        }
+
+    def point_loss(self):
+        if self.point_a.numel() == 0:
+            zero = torch.zeros((), dtype=self.dtype, device=self.device)
+            return {"point": zero, "point_rmse": zero}
+        log_scale, chunk_rotation, chunk_translation = self.sim3()
+        xa = transform_points(
+            self.point_a,
+            log_scale[self.point_chunk_a],
+            chunk_rotation[self.point_chunk_a],
+            chunk_translation[self.point_chunk_a],
+        )
+        xb = transform_points(
+            self.point_b,
+            log_scale[self.point_chunk_b],
+            chunk_rotation[self.point_chunk_b],
+            chunk_translation[self.point_chunk_b],
+        )
+        sq = torch.sum((xa - xb) ** 2, dim=-1)
+        weight = self.point_weight / self.point_weight.mean().clamp_min(1e-12)
+        return {
+            "point": self.robust_mean(sq, float(self.cfg["sigma_point"]), weight=weight),
+            "point_rmse": torch.sqrt((sq * weight).sum() / weight.sum().clamp_min(1e-12)),
+        }
+
+    def reprojection_loss(self):
+        if self.reproj_point.numel() == 0 or float(self.cfg["lambda_reproj"]) <= 0.0:
+            zero = torch.zeros((), dtype=self.dtype, device=self.device)
+            return {"reprojection": zero, "reprojection_rmse": zero}
+
+        log_scale, chunk_rotation, chunk_translation = self.sim3()
+        body_rotation, body_center, extrinsic_rotation, extrinsic_translation = self.rig()
+        xg = transform_points(
+            self.reproj_point,
+            log_scale[self.reproj_chunk],
+            chunk_rotation[self.reproj_chunk],
+            chunk_translation[self.reproj_chunk],
+        )
+        br = body_rotation[self.reproj_time]
+        bc = body_center[self.reproj_time]
+        er = extrinsic_rotation[self.reproj_camera]
+        et = extrinsic_translation[self.reproj_camera]
+        rc = br @ er
+        cc = bc + torch.einsum("nij,nj->ni", br, et)
+        xc = torch.einsum("nij,nj->ni", rc.transpose(-1, -2), xg - cc)
+        z = xc[:, 2]
+        valid = z > float(self.cfg["min_depth"])
+        if not torch.any(valid):
+            zero = torch.zeros((), dtype=self.dtype, device=self.device)
+            return {"reprojection": zero, "reprojection_rmse": zero}
+        cam = self.reproj_camera[valid]
+        fx = torch.exp(self.log_fx[cam])
+        fy = torch.exp(self.log_fy[cam])
+        u = fx * (xc[valid, 0] / z[valid]) + self.cx[cam]
+        v = fy * (xc[valid, 1] / z[valid]) + self.cy[cam]
+        residual = torch.stack((u, v), dim=-1) - self.reproj_pixel[valid]
+        sq = torch.sum(residual ** 2, dim=-1)
+        return {
+            "reprojection": self.robust_mean(sq, float(self.cfg["sigma_pixel"])),
+            "reprojection_rmse": torch.sqrt(sq.mean().clamp_min(0.0)),
+        }
+
+    def prior_loss(self):
+        kappa = self.intrinsics()
+        k_prior_sq = torch.sum((kappa - self.intrinsic_prior) ** 2, dim=-1)
+        _, _, _, et = self.rig()
+        ext_sq = torch.sum(et ** 2, dim=-1) / (float(self.cfg["sigma_rig_size"]) ** 2)
+        return {
+            "intrinsic_prior": k_prior_sq.mean(),
+            "extrinsic_prior": ext_sq.mean(),
+        }
+
+    def forward(self):
+        losses = {}
+        losses.update(self.rig_loss())
+        losses.update(self.point_loss())
+        losses.update(self.reprojection_loss())
+        losses.update(self.prior_loss())
+        total = (
+            float(self.cfg["lambda_rig_position"]) * losses["rig_position"]
+            + float(self.cfg["lambda_rig_rotation"]) * losses["rig_rotation"]
+            + float(self.cfg["lambda_point"]) * losses["point"]
+            + float(self.cfg["lambda_reproj"]) * losses["reprojection"]
+            + float(self.cfg["lambda_intrinsic_prior"]) * losses["intrinsic_prior"]
+            + float(self.cfg["lambda_extrinsic_prior"]) * losses["extrinsic_prior"]
+        )
+        losses["total"] = total
+        return losses
+
+    @torch.no_grad()
+    def export_numpy(self):
+        log_scale, chunk_rotation, chunk_translation = self.sim3()
+        body_rotation, body_center, extrinsic_rotation, extrinsic_translation = self.rig()
+        intr = self.intrinsics()
+        return {
+            "chunk_scale": torch.exp(log_scale).detach().cpu().numpy(),
+            "chunk_rotation": chunk_rotation.detach().cpu().numpy(),
+            "chunk_translation": chunk_translation.detach().cpu().numpy(),
+            "body_rotation": body_rotation.detach().cpu().numpy(),
+            "body_center": body_center.detach().cpu().numpy(),
+            "extrinsic_rotation": extrinsic_rotation.detach().cpu().numpy(),
+            "extrinsic_translation": extrinsic_translation.detach().cpu().numpy(),
+            "intrinsics": intr.detach().cpu().numpy(),
+        }
+

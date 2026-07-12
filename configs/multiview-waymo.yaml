@@ -28,5 +28,16 @@ Model:
       min_depth: 1e-6
       max_points: 200000
       seed: 42
+  rig_aware:
+    enable: true
+    reference_camera: "FRONT"
+    max_iterations: 300
+    learning_rate: 0.03
+    point_edges_per_pair: 20000
+    reproj_points_per_frame: 256
+    lambda_rig_position: 1.0
+    lambda_rig_rotation: 1.0
+    lambda_point: 1.0
+    lambda_reproj: 0.0
   delete_temp_files: True
   image_resolution: [1920,1280]

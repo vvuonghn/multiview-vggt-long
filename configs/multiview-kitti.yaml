@@ -24,4 +24,15 @@ Model:
       weight: 0.3
     deep:
       weight: 0.0
+  rig_aware:
+    enable: true
+    reference_camera: "image_2"
+    max_iterations: 300
+    learning_rate: 0.03
+    point_edges_per_pair: 20000
+    reproj_points_per_frame: 256
+    lambda_rig_position: 1.0
+    lambda_rig_rotation: 1.0
+    lambda_point: 1.0
+    lambda_reproj: 0.0
   delete_temp_files: True
