@@ -18,6 +18,41 @@ def _select_device(cfg):
     return torch.device("cpu")
 
 
+def _phase_parameter_groups(model):
+    return {
+        "coarse": [
+            model.chunk_log_scale,
+            model.chunk_rotvec,
+            model.chunk_translation,
+            model.body_rotvec,
+            model.body_center,
+        ],
+        "fine": [
+            model.chunk_log_scale,
+            model.chunk_rotvec,
+            model.chunk_translation,
+            model.body_rotvec,
+            model.body_center,
+            model.extrinsic_rotvec,
+            model.extrinsic_translation,
+            model.log_fx,
+            model.log_fy,
+            model.cx,
+            model.cy,
+        ],
+    }
+
+
+def _set_trainable_parameters(model, trainable_params):
+    trainable_ids = {id(param) for param in trainable_params}
+    for param in model.parameters():
+        param.requires_grad_(id(param) in trainable_ids)
+
+
+def _build_optimizer(trainable_params, learning_rate):
+    return torch.optim.Adam(trainable_params, lr=learning_rate)
+
+
 def _evaluate_metrics(model):
     with torch.no_grad():
         return {key: float(value.detach().cpu()) for key, value in model().items()}
@@ -71,11 +106,13 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
     data = build_rig_aware_data(runner, sequential_sim3, cfg)
     device = _select_device(cfg)
     model = RigAwareJointModel(data, cfg, device=device).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=float(cfg["learning_rate"]))
-
     history = []
     max_iterations = int(cfg["max_iterations"])
     print_every = int(cfg.get("print_every", 25))
+    coarse_iterations = int(round(max_iterations * float(cfg.get("coarse_iteration_ratio", 0.6))))
+    coarse_iterations = min(max(coarse_iterations, 1), max_iterations)
+    fine_iterations = max_iterations - coarse_iterations
+    fine_learning_rate = float(cfg["learning_rate"]) * float(cfg.get("fine_learning_rate_scale", 0.35))
     init_metrics = _evaluate_metrics(model)
     best_metrics = deepcopy(init_metrics)
     best_total = init_metrics["total"]
@@ -93,33 +130,85 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
         f"loop_rot_rmse={init_metrics.get('loop_rotation_rmse', 0.0):.6g} "
         f"loop_scale_rmse={init_metrics.get('loop_scale_rmse', 0.0):.6g}"
     )
+    phase_specs = [
+        ("coarse", coarse_iterations, float(cfg["learning_rate"])),
+        ("fine", fine_iterations, fine_learning_rate),
+    ]
+    scheduler_patience = int(cfg.get("scheduler_patience", 30))
+    scheduler_factor = float(cfg.get("scheduler_factor", 0.5))
+    early_stop_patience = int(cfg.get("early_stop_patience", 80))
+    param_groups = _phase_parameter_groups(model)
+    global_iteration = 0
+    last_best_global_iteration = -1
 
-    for itr in range(max_iterations):
-        optimizer.zero_grad(set_to_none=True)
-        losses = model()
-        losses["total"].backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0)
-        optimizer.step()
+    for phase_name, phase_iterations, phase_lr in phase_specs:
+        if phase_iterations <= 0:
+            continue
+        trainable_params = [param for param in param_groups[phase_name] if param is not None]
+        _set_trainable_parameters(model, trainable_params)
+        optimizer = _build_optimizer(trainable_params, phase_lr)
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer,
+            mode="min",
+            factor=scheduler_factor,
+            patience=max(1, scheduler_patience),
+            min_lr=phase_lr * 0.1,
+        )
+        print(
+            f"[RigAware] phase={phase_name} iterations={phase_iterations} "
+            f"lr={phase_lr:.4g} trainable={len(trainable_params)}"
+        )
 
-        row = _evaluate_metrics(model)
-        row["iteration"] = itr
-        history.append(row)
-        if row["total"] < best_total:
-            best_total = row["total"]
-            best_metrics = deepcopy(row)
-            best_iteration = itr
-            best_state = deepcopy(model.state_dict())
-        if itr == 0 or (itr + 1) % print_every == 0 or itr == max_iterations - 1:
-            print(
-                "[RigAware] "
-                f"iter={itr + 1}/{max_iterations} total={row['total']:.6g} "
-                f"rig_pos_rmse={row['rig_position_rmse']:.6g} "
-                f"rig_rot_rmse={row['rig_rotation_rmse']:.6g} "
-                f"point_rmse={row['point_rmse']:.6g} "
-                f"loop_trans_rmse={row.get('loop_translation_rmse', 0.0):.6g} "
-                f"loop_rot_rmse={row.get('loop_rotation_rmse', 0.0):.6g} "
-                f"reproj_rmse={row['reprojection_rmse']:.6g}"
-            )
+        for phase_itr in range(phase_iterations):
+            optimizer.zero_grad(set_to_none=True)
+            losses = model()
+            losses["total"].backward()
+            torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=10.0)
+            optimizer.step()
+
+            row = _evaluate_metrics(model)
+            row["iteration"] = global_iteration
+            row["phase"] = phase_name
+            history.append(row)
+            scheduler.step(row["total"])
+            if row["total"] < best_total:
+                best_total = row["total"]
+                best_metrics = deepcopy(row)
+                best_iteration = global_iteration
+                best_state = deepcopy(model.state_dict())
+                last_best_global_iteration = global_iteration
+
+            if (
+                phase_itr == 0
+                or (phase_itr + 1) % print_every == 0
+                or phase_itr == phase_iterations - 1
+            ):
+                current_lr = optimizer.param_groups[0]["lr"]
+                print(
+                    "[RigAware] "
+                    f"phase={phase_name} iter={phase_itr + 1}/{phase_iterations} "
+                    f"global={global_iteration + 1}/{max_iterations} lr={current_lr:.4g} "
+                    f"total={row['total']:.6g} "
+                    f"rig_pos_rmse={row['rig_position_rmse']:.6g} "
+                    f"rig_rot_rmse={row['rig_rotation_rmse']:.6g} "
+                    f"point_rmse={row['point_rmse']:.6g} "
+                    f"loop_trans_rmse={row.get('loop_translation_rmse', 0.0):.6g} "
+                    f"loop_rot_rmse={row.get('loop_rotation_rmse', 0.0):.6g} "
+                    f"reproj_rmse={row['reprojection_rmse']:.6g}"
+                )
+
+            global_iteration += 1
+            if (
+                phase_name == "fine"
+                and last_best_global_iteration >= 0
+                and (global_iteration - last_best_global_iteration) >= early_stop_patience
+            ):
+                print(
+                    f"[RigAware] early stop in phase={phase_name} after "
+                    f"{global_iteration - last_best_global_iteration} iterations without improvement"
+                )
+                phase_iterations = phase_itr + 1
+                break
 
     model.load_state_dict(best_state)
     export = model.export_numpy()

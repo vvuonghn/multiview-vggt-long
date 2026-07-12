@@ -276,6 +276,28 @@ def _preprocess_sky_mask_on_largest_canvas(image_path, canvas_size, final_hw, on
     return _preprocess_boolean_mask(canvas > 0, final_hw, target_size=target_size)
 
 
+def _compute_loose_alignment_conf_threshold(conf1, conf2, config):
+    pointcloud_cfg = config.get("Model", {}).get("Pointcloud_Save", {})
+    scale = float(pointcloud_cfg.get("align_conf_threshold_scale", 0.1))
+    return min(np.median(conf1), np.median(conf2)) * scale
+
+
+def _compute_strict_alignment_conf_threshold(conf1, conf2, config):
+    pointcloud_cfg = config.get("Model", {}).get("Pointcloud_Save", {})
+    percentile = pointcloud_cfg.get("align_conf_threshold_percentile")
+    if percentile is None:
+        return _compute_loose_alignment_conf_threshold(conf1, conf2, config)
+    percentile = float(percentile)
+    if percentile <= 1.0:
+        percentile *= 100.0
+
+    valid1 = conf1[np.isfinite(conf1) & (conf1 > 0)]
+    valid2 = conf2[np.isfinite(conf2) & (conf2 > 0)]
+    if len(valid1) == 0 or len(valid2) == 0:
+        return -1.0
+    return min(np.percentile(valid1, percentile), np.percentile(valid2, percentile))
+
+
 def remove_duplicates(data_list):
     """
         data_list: [(67, (3386, 3406), 48, (2435, 2455)), ...]
@@ -1138,7 +1160,7 @@ class VGGT_Long:
             )
 
             if self.config['Model']['Pointcloud_Save'].get('use_conf_filter', True):
-                conf_threshold = min(np.median(conf1), np.median(conf2)) * 0.1
+                conf_threshold = _compute_loose_alignment_conf_threshold(conf1, conf2, self.config)
             else:
                 conf_threshold = -1.0
             s, R, t = weighted_align_point_maps(point_map1, 
@@ -1155,6 +1177,44 @@ class VGGT_Long:
                                                 depth_point_map2=depth_points2,
                                                 depth_conf2=depth_conf2,
                                                 depth_mask=mask)
+            if conf_threshold >= 0.0:
+                mean_error = compute_alignment_error(point_map1, conf1, point_map2, conf2, conf_threshold, s, R, t)
+                trigger_error = float(
+                    self.config['Model']['Pointcloud_Save'].get('align_percentile_trigger_error', 0.08)
+                )
+                percentile = self.config['Model']['Pointcloud_Save'].get('align_conf_threshold_percentile')
+                if percentile is not None and mean_error > trigger_error:
+                    strict_threshold = _compute_strict_alignment_conf_threshold(conf1, conf2, self.config)
+                    print(
+                        f"[Align] retry with strict confidence threshold: "
+                        f"loose_error={mean_error:.6g} trigger={trigger_error:.6g} "
+                        f"loose_threshold={conf_threshold:.6g} strict_threshold={strict_threshold:.6g}"
+                    )
+                    s_strict, R_strict, t_strict = weighted_align_point_maps(
+                        point_map1,
+                        conf1,
+                        point_map2,
+                        conf2,
+                        mask,
+                        conf_threshold=strict_threshold,
+                        config=self.config,
+                        pose_points1=pose_points1,
+                        pose_points2=pose_points2,
+                        depth_point_map1=depth_points1,
+                        depth_conf1=depth_conf1,
+                        depth_point_map2=depth_points2,
+                        depth_conf2=depth_conf2,
+                        depth_mask=mask,
+                    )
+                    strict_error = compute_alignment_error(
+                        point_map1, conf1, point_map2, conf2, strict_threshold, s_strict, R_strict, t_strict
+                    )
+                    if strict_error < mean_error:
+                        print(f"[Align] accepted strict candidate: {mean_error:.6g} -> {strict_error:.6g}")
+                        conf_threshold = strict_threshold
+                        s, R, t = s_strict, R_strict, t_strict
+                    else:
+                        print(f"[Align] kept loose candidate: {mean_error:.6g} <= {strict_error:.6g}")
             print("Estimated Scale:", s)
             print("Estimated Rotation:\n", R)
             print("Estimated Translation:", t)
@@ -1183,7 +1243,7 @@ class VGGT_Long:
                 conf_a = chunk_data_a['world_points_conf'][chunk_a_rela_begin:chunk_a_rela_end]
 
                 if self.config['Model']['Pointcloud_Save'].get('use_conf_filter', True):
-                    conf_threshold = min(np.median(conf_a), np.median(conf_loop)) * 0.1
+                    conf_threshold = _compute_loose_alignment_conf_threshold(conf_a, conf_loop, self.config)
                 else:
                     conf_threshold = -1.0
                 mask = None
@@ -1239,7 +1299,7 @@ class VGGT_Long:
                 conf_b = chunk_data_b['world_points_conf'][chunk_b_rela_begin:chunk_b_rela_end]
 
                 if self.config['Model']['Pointcloud_Save'].get('use_conf_filter', True):
-                    conf_threshold = min(np.median(conf_b), np.median(conf_loop)) * 0.1
+                    conf_threshold = _compute_loose_alignment_conf_threshold(conf_b, conf_loop, self.config)
                 else:
                     conf_threshold = -1.0
                 mask = None

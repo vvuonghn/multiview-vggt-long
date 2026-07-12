@@ -31,8 +31,8 @@ Model:
   rig_aware:
     enable: true
     reference_camera: "FRONT"
-    max_iterations: 300
-    learning_rate: 0.03
+    max_iterations: 360
+    learning_rate: 0.02
     point_edges_per_pair: 20000
     reproj_points_per_frame: 256
     lambda_rig_position: 1.0
