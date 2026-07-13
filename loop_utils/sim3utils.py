@@ -945,6 +945,7 @@ def weighted_align_point_maps(
     config,
     pose_points1=None,
     pose_points2=None,
+    pose_point_weights=None,
     depth_point_map1=None,
     depth_conf1=None,
     depth_point_map2=None,
@@ -1104,16 +1105,42 @@ def weighted_align_point_maps(
         pose_points2 = pose_points2[valid_pose_mask]
         if len(pose_points1) > 0:
             camera_pose_weight = constraint_weights["camera_pose"]
-            pose_weight_per_point = base_point_weight_sum * camera_pose_weight / len(pose_points1)
-            pose_weights = np.full(len(pose_points1), pose_weight_per_point, dtype=all_weights.dtype)
-            all_pts1 = np.concatenate([all_pts1, pose_points1], axis=0)
-            all_pts2 = np.concatenate([all_pts2, pose_points2], axis=0)
-            all_weights = np.concatenate([all_weights, pose_weights], axis=0)
-            print(
-                "Added Sim(3) pose constraints: "
-                f"{len(pose_points1)} camera centers, "
-                f"weight={camera_pose_weight:g}"
-            )
+            if pose_point_weights is not None:
+                pose_point_weights = np.asarray(
+                    pose_point_weights,
+                    dtype=all_weights.dtype,
+                ).reshape(-1)
+                if len(pose_point_weights) != len(valid_pose_mask):
+                    raise ValueError(
+                        "pose_point_weights must match the number of raw pose correspondences"
+                    )
+                pose_point_weights = pose_point_weights[valid_pose_mask]
+                pose_point_weights = np.where(
+                    np.isfinite(pose_point_weights) & (pose_point_weights > 0.0),
+                    pose_point_weights,
+                    0.0,
+                )
+                pose_weight_sum = float(np.sum(pose_point_weights))
+                if pose_weight_sum <= 1e-12:
+                    pose_weights = None
+                else:
+                    pose_weights = pose_point_weights * (
+                        base_point_weight_sum * camera_pose_weight / pose_weight_sum
+                    )
+            else:
+                pose_weight_per_point = base_point_weight_sum * camera_pose_weight / len(pose_points1)
+                pose_weights = np.full(len(pose_points1), pose_weight_per_point, dtype=all_weights.dtype)
+            if pose_weights is None:
+                print("Skipped Sim(3) pose constraints because all pose weights were invalid")
+            else:
+                all_pts1 = np.concatenate([all_pts1, pose_points1], axis=0)
+                all_pts2 = np.concatenate([all_pts2, pose_points2], axis=0)
+                all_weights = np.concatenate([all_weights, pose_weights], axis=0)
+                print(
+                    "Added Sim(3) pose constraints: "
+                    f"{len(pose_points1)} pose anchors, "
+                    f"weight={camera_pose_weight:g}"
+                )
     
     if config['Model']['align_method'] == 'numba':
         s, R, t = robust_weighted_estimate_sim3_numba(all_pts2, 

@@ -19,11 +19,16 @@ Model:
   disable_sky_mask: False
   sim3_constraint:
     point_cloud:
-      weight: 0.3333333334
+      weight: 0.65
     camera_pose:
-      weight: 0.3333333333
+      weight: 0.35
+      use_rotation_anchors: true
+      translation_anchor_weight: 1.0
+      rotation_anchor_weight: 0.35
+      rotation_anchor_scale: 0.35
+      min_rotation_anchor_length: 0.05
     deep:
-      weight: 0.3333333334
+      weight: 0.0
       conf_threshold: 0.0
       min_depth: 1e-6
       max_points: 200000

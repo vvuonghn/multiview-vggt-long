@@ -736,38 +736,88 @@ class VGGT_Long:
             raise ValueError(f"Expected extrinsics with shape (N, 4, 4), got {extrinsics.shape}")
         return extrinsics[:, :3, 3]
 
+    def _build_pose_anchor_constraints(self, extrinsics1, extrinsics2):
+        extrinsics1 = np.asarray(extrinsics1)
+        extrinsics2 = np.asarray(extrinsics2)
+        centers1 = self._camera_centers_from_extrinsics(extrinsics1)
+        centers2 = self._camera_centers_from_extrinsics(extrinsics2)
+        if centers1 is None or centers2 is None:
+            return None, None, None
+
+        camera_pose_cfg = self.config.get("Model", {}).get("sim3_constraint", {}).get("camera_pose", {})
+        use_rotation = bool(camera_pose_cfg.get("use_rotation_anchors", True))
+        center_weight = float(camera_pose_cfg.get("translation_anchor_weight", 1.0))
+        rotation_weight = float(camera_pose_cfg.get("rotation_anchor_weight", 0.35))
+        if (not use_rotation) or rotation_weight <= 0.0:
+            weights = np.full(len(centers1), max(center_weight, 1e-6), dtype=np.float32)
+            return centers1, centers2, weights
+
+        deltas = np.linalg.norm(np.diff(centers1, axis=0), axis=1)
+        deltas = deltas[np.isfinite(deltas) & (deltas > 1e-6)]
+        if len(deltas) == 0:
+            deltas = np.linalg.norm(np.diff(centers2, axis=0), axis=1)
+            deltas = deltas[np.isfinite(deltas) & (deltas > 1e-6)]
+        if len(deltas) > 0:
+            base_scale = float(np.median(deltas))
+        else:
+            spread = np.linalg.norm(np.nanmax(centers1, axis=0) - np.nanmin(centers1, axis=0))
+            base_scale = float(spread) if np.isfinite(spread) and spread > 1e-6 else 1.0
+        axis_length = max(
+            float(camera_pose_cfg.get("rotation_anchor_scale", 0.35)) * base_scale,
+            float(camera_pose_cfg.get("min_rotation_anchor_length", 0.05)),
+        )
+
+        rot1 = extrinsics1[:, :3, :3]
+        rot2 = extrinsics2[:, :3, :3]
+        anchor_sets1 = [centers1]
+        anchor_sets2 = [centers2]
+        weight_sets = [np.full(len(centers1), max(center_weight, 1e-6), dtype=np.float32)]
+        for axis_idx in range(3):
+            anchor_sets1.append(centers1 + axis_length * rot1[:, :, axis_idx])
+            anchor_sets2.append(centers2 + axis_length * rot2[:, :, axis_idx])
+            weight_sets.append(np.full(len(centers1), rotation_weight, dtype=np.float32))
+
+        pose_points1 = np.concatenate(anchor_sets1, axis=0)
+        pose_points2 = np.concatenate(anchor_sets2, axis=0)
+        pose_weights = np.concatenate(weight_sets, axis=0)
+        print(
+            f"Built pose-anchor constraints: cameras={len(centers1)} "
+            f"anchors={len(pose_points1)} axis_length={axis_length:.6g}"
+        )
+        return pose_points1, pose_points2, pose_weights
+
     def _build_overlap_pose_constraints(self, chunk_data1, chunk_data2):
         _, constraint_weights = get_sim3_constraint_config(self.config)
         if constraint_weights["camera_pose"] <= 0.0:
-            return None, None
+            return None, None, None
         if "extrinsic" not in chunk_data1 or "extrinsic" not in chunk_data2:
-            return None, None
+            return None, None, None
 
         alignment_count = self.chunk_alignment
         chunk2_alignment_start = self.overlap - alignment_count
         chunk2_alignment_end = self.overlap
-        centers1 = self._camera_centers_from_extrinsics(
+        extrinsics1 = np.asarray(
             chunk_data1["extrinsic"][-alignment_count:]
         )
-        centers2 = self._camera_centers_from_extrinsics(
+        extrinsics2 = np.asarray(
             chunk_data2["extrinsic"][chunk2_alignment_start:chunk2_alignment_end]
         )
-        return centers1, centers2
+        return self._build_pose_anchor_constraints(extrinsics1, extrinsics2)
 
     def _build_range_pose_constraints(self, chunk_data, local_begin, local_end, loop_data, loop_begin, loop_end):
         _, constraint_weights = get_sim3_constraint_config(self.config)
         if constraint_weights["camera_pose"] <= 0.0:
-            return None, None
+            return None, None, None
         if "extrinsic" not in chunk_data or "extrinsic" not in loop_data:
-            return None, None
+            return None, None, None
 
-        centers_chunk = self._camera_centers_from_extrinsics(
+        extrinsics_chunk = np.asarray(
             chunk_data["extrinsic"][local_begin:local_end]
         )
-        centers_loop = self._camera_centers_from_extrinsics(
+        extrinsics_loop = np.asarray(
             loop_data["extrinsic"][loop_begin:loop_end]
         )
-        return centers_chunk, centers_loop
+        return self._build_pose_anchor_constraints(extrinsics_chunk, extrinsics_loop)
 
     def get_loop_pairs(self):
         loop_image_paths, loop_index_to_global = self._get_loop_camera_paths()
@@ -997,7 +1047,7 @@ class VGGT_Long:
                 chunk_data1,
                 chunk_data2,
             )
-            pose_points1, pose_points2 = self._build_overlap_pose_constraints(
+            pose_points1, pose_points2, pose_point_weights = self._build_overlap_pose_constraints(
                 chunk_data1,
                 chunk_data2,
             )
@@ -1019,6 +1069,7 @@ class VGGT_Long:
                                                 config=self.config,
                                                 pose_points1=pose_points1,
                                                 pose_points2=pose_points2,
+                                                pose_point_weights=pose_point_weights,
                                                 depth_point_map1=depth_points1,
                                                 depth_conf1=depth_conf1,
                                                 depth_point_map2=depth_points2,
@@ -1047,6 +1098,7 @@ class VGGT_Long:
                         config=self.config,
                         pose_points1=pose_points1,
                         pose_points2=pose_points2,
+                        pose_point_weights=pose_point_weights,
                         depth_point_map1=depth_points1,
                         depth_conf1=depth_conf1,
                         depth_point_map2=depth_points2,
@@ -1098,7 +1150,7 @@ class VGGT_Long:
                     mask_loop = item[1]['mask'][:chunk_a_range[1] - chunk_a_range[0]]
                     mask_a = chunk_data_a['mask'][chunk_a_rela_begin:chunk_a_rela_end]
                     mask = mask_loop.squeeze() & mask_a.squeeze()
-                pose_points_a, pose_points_loop = self._build_range_pose_constraints(
+                pose_points_a, pose_points_loop, pose_weights_a = self._build_range_pose_constraints(
                     chunk_data_a,
                     chunk_a_rela_begin,
                     chunk_a_rela_end,
@@ -1123,6 +1175,7 @@ class VGGT_Long:
                                                           config=self.config,
                                                           pose_points1=pose_points_a,
                                                           pose_points2=pose_points_loop,
+                                                          pose_point_weights=pose_weights_a,
                                                           depth_point_map1=depth_points_a,
                                                           depth_conf1=depth_conf_a,
                                                           depth_point_map2=depth_points_loop,
@@ -1156,7 +1209,7 @@ class VGGT_Long:
                     mask = mask_loop.squeeze() & mask_b.squeeze()
                 loop_b_len = chunk_b_range[1] - chunk_b_range[0]
                 loop_extrinsic_count = len(item[1]["extrinsic"]) if "extrinsic" in item[1] else 0
-                pose_points_b, pose_points_loop = self._build_range_pose_constraints(
+                pose_points_b, pose_points_loop, pose_weights_b = self._build_range_pose_constraints(
                     chunk_data_b,
                     chunk_b_rela_begin,
                     chunk_b_rela_end,
@@ -1181,6 +1234,7 @@ class VGGT_Long:
                                                           config=self.config,
                                                           pose_points1=pose_points_b,
                                                           pose_points2=pose_points_loop,
+                                                          pose_point_weights=pose_weights_b,
                                                           depth_point_map1=depth_points_b,
                                                           depth_conf1=depth_conf_b,
                                                           depth_point_map2=depth_points_loop,
