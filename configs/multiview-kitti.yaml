@@ -22,8 +22,12 @@ Model:
       weight: 0.7
     camera_pose:
       weight: 0.3
-    deep:
-      weight: 0.0
+      cameras: "image_2,image_3"
+      use_rotation_anchors: true
+      translation_anchor_weight: 1.0
+      rotation_anchor_weight: 0.35
+      rotation_anchor_scale: 0.35
+      min_rotation_anchor_length: 0.05
   rig_aware:
     enable: true
     reference_camera: "image_2"
