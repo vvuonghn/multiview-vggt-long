@@ -3,7 +3,7 @@ set -euo pipefail
 
 export CUDA_VISIBLE_DEVICES=0
 
-data_root="/home/vuongho/workplace/dataset/avg-kitti/dataset/sequences"
+data_root="data/kitti/sequences"
 output_root="exps/kitti-multiview"
 config_path="configs/multiview-kitti.yaml"
 camera_order="image_2,image_3" # KITTI color stereo: image_2=left, image_3=right
