@@ -173,6 +173,8 @@ def try_load_ply(path: Path, max_points: int, seed: int) -> Tuple[np.ndarray, np
         colors = np.column_stack([vertex["red"], vertex["green"], vertex["blue"]]).astype(np.uint8)
     else:
         colors = np.full((len(points), 3), 90, dtype=np.uint8)
+    # PLY stores RGB, while OpenCV drawing/video buffers are BGR.
+    colors = colors[:, ::-1]
     finite = np.isfinite(points).all(axis=1)
     points = points[finite]
     colors = colors[finite]
@@ -182,6 +184,18 @@ def try_load_ply(path: Path, max_points: int, seed: int) -> Tuple[np.ndarray, np
         points = points[idx]
         colors = colors[idx]
     return points, colors
+
+
+def open_video_writer(out_path: Path, fps: float, size: Tuple[int, int]) -> cv2.VideoWriter:
+    suffix = out_path.suffix.lower()
+    codec_candidates = ["avc1", "H264", "mp4v"] if suffix == ".mp4" else ["MJPG", "XVID"]
+    for codec in codec_candidates:
+        writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*codec), fps, size)
+        if writer.isOpened():
+            print(f"[vis_kitti] using video codec {codec}")
+            return writer
+        writer.release()
+    raise RuntimeError(f"Could not open video writer for {out_path}")
 
 
 def draw_pointcloud_topdown(points: np.ndarray, colors: np.ndarray, poses: np.ndarray, frame_idx: int, size: Tuple[int, int]) -> np.ndarray:
@@ -217,8 +231,9 @@ def draw_pointcloud_topdown(points: np.ndarray, colors: np.ndarray, poses: np.nd
 
 def make_frame(
     frame_idx: int,
-    stem: str,
-    tracks: Dict[str, Dict[str, Path]],
+    total_frames: int,
+    stem: str | None,
+    tracks: Dict[str, Dict[str, Path]] | None,
     cameras: List[str],
     poses_by_camera: Dict[str, np.ndarray],
     pointcloud: Tuple[np.ndarray, np.ndarray] | None,
@@ -228,19 +243,24 @@ def make_frame(
     pad = 16
     canvas = np.full((height, width, 3), 236, dtype=np.uint8)
 
-    top_h = int(height * 0.57)
-    tile_w = (width - 3 * pad) // 2
-    tile_h = top_h - 2 * pad
-    for idx, camera in enumerate(cameras[:2]):
-        image = read_bgr(tracks[camera][stem])
-        tile = resize_fit(image, (tile_w, tile_h), bg=(20, 24, 30))
-        x = pad + idx * (tile_w + pad)
-        y = pad
-        canvas[y : y + tile_h, x : x + tile_w] = tile
-        put_label(canvas, CAMERA_LABELS.get(camera, camera), (x + 14, y + 32))
+    if tracks is not None and stem is not None:
+        top_h = int(height * 0.57)
+        tile_w = (width - 3 * pad) // 2
+        tile_h = top_h - 2 * pad
+        for idx, camera in enumerate(cameras[:2]):
+            image = read_bgr(tracks[camera][stem])
+            tile = resize_fit(image, (tile_w, tile_h), bg=(20, 24, 30))
+            x = pad + idx * (tile_w + pad)
+            y = pad
+            canvas[y : y + tile_h, x : x + tile_w] = tile
+            put_label(canvas, CAMERA_LABELS.get(camera, camera), (x + 14, y + 32))
 
-    bottom_y = top_h
-    bottom_h = height - top_h - pad
+        bottom_y = top_h
+        bottom_h = height - top_h - pad
+    else:
+        bottom_y = pad
+        bottom_h = height - 2 * pad
+
     panel_w = (width - 3 * pad) // 2
     traj_panel = draw_trajectory_panel(poses_by_camera, frame_idx, (panel_w, bottom_h))
     canvas[bottom_y : bottom_y + bottom_h, pad : pad + panel_w] = traj_panel
@@ -260,13 +280,13 @@ def make_frame(
         cv2.putText(pc_panel, "point cloud unavailable", (18, bottom_h // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (70, 74, 80), 2, cv2.LINE_AA)
     canvas[bottom_y : bottom_y + bottom_h, 2 * pad + panel_w : 2 * pad + 2 * panel_w] = pc_panel
 
-    put_label(canvas, f"frame {frame_idx + 1:04d} / {len(next(iter(tracks.values()))):04d}", (pad + 8, height - 22), scale=0.62)
+    put_label(canvas, f"frame {frame_idx + 1:04d} / {total_frames:04d}", (pad + 8, height - 22), scale=0.62)
     return canvas
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Render a KITTI multiview reconstruction summary video.")
-    parser.add_argument("--image_dir", type=Path, required=True, help="KITTI sequence directory containing image_2/image_3.")
+    parser.add_argument("--image_dir", type=Path, default=None, help="Optional KITTI sequence directory for rendering camera-image panels.")
     parser.add_argument("--pred", type=Path, required=True, help="VGGT-Long run output directory.")
     parser.add_argument("--out", type=Path, default=None, help="Output MP4 path. Defaults to <pred>/kitti_multiview.mp4.")
     parser.add_argument("--cameras", default="image_2,image_3", help="Comma-separated KITTI camera folders.")
@@ -285,9 +305,14 @@ def main() -> None:
     if len(cameras) < 2:
         raise ValueError("--cameras should include at least left and right camera folders")
 
-    stems, tracks = load_image_tracks(args.image_dir, cameras)
+    stems = None
+    tracks = None
+    if args.image_dir is not None:
+        stems, tracks = load_image_tracks(args.image_dir, cameras)
     poses_by_camera = load_pred_poses(args.pred, cameras)
-    frame_count = min(len(stems), min(len(poses) for poses in poses_by_camera.values()))
+    frame_count = min(len(poses) for poses in poses_by_camera.values())
+    if stems is not None:
+        frame_count = min(frame_count, len(stems))
     if args.max_frames > 0:
         frame_count = min(frame_count, args.max_frames)
     if frame_count <= 0:
@@ -302,19 +327,13 @@ def main() -> None:
 
     out_path = args.out or (args.pred / "kitti_multiview.mp4")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    writer = cv2.VideoWriter(
-        str(out_path),
-        cv2.VideoWriter_fourcc(*"mp4v"),
-        args.fps,
-        (args.width, args.height),
-    )
-    if not writer.isOpened():
-        raise RuntimeError(f"Could not open video writer for {out_path}")
+    writer = open_video_writer(out_path, args.fps, (args.width, args.height))
 
-    for frame_idx, stem in enumerate(stems[:frame_count]):
+    for frame_idx in range(frame_count):
         frame = make_frame(
             frame_idx,
-            stem,
+            frame_count,
+            stems[frame_idx] if stems is not None else None,
             tracks,
             cameras,
             poses_by_camera,
@@ -322,7 +341,7 @@ def main() -> None:
             args.width,
             args.height,
         )
-        writer.write(frame)
+        writer.write(np.ascontiguousarray(frame))
         if frame_idx == 0 or (frame_idx + 1) % 50 == 0 or frame_idx + 1 == frame_count:
             print(f"[vis_kitti] rendered {frame_idx + 1}/{frame_count}")
     writer.release()

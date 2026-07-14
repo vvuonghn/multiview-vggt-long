@@ -12,6 +12,7 @@ Model:
   chunk_timesteps: 40
   overlap_timesteps: 20
   chunk_alignment_timesteps: 15
+  chunk_batch_size: 3
 
   loop_chunk_size: 20
   loop_enable: True

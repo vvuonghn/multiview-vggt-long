@@ -45,7 +45,6 @@ for scene in "${scene_ls[@]}"; do
         --save_dir "${scene_run_dir}"
 
     python vis/vis_kitti.py \
-        --image_dir "${image_dir}" \
         --pred "${scene_run_dir}" \
         --out "${scene_run_dir}/kitti_multiview.mp4" \
         --cameras "${camera_order}" \
