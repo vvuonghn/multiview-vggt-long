@@ -883,46 +883,65 @@ class VGGT_Long:
         camera_pose_cfg = self.config.get("Model", {}).get("sim3_constraint", {}).get("camera_pose", {})
         return camera_pose_cfg.get("mode", "anchors")
 
-    def _select_talo_camera_extrinsics(self, extrinsics):
+    def _select_camera_pose_extrinsics(self, extrinsics):
         extrinsics = np.asarray(extrinsics)
         if not self.is_multiview:
             return extrinsics
 
         camera_pose_cfg = self.config.get("Model", {}).get("sim3_constraint", {}).get("camera_pose", {})
-        if bool(camera_pose_cfg.get("use_all_cameras", False)):
+        selected_cameras = camera_pose_cfg.get("cameras")
+        if selected_cameras is None and bool(camera_pose_cfg.get("use_all_cameras", False)):
             return extrinsics
 
         num_cameras = len(self.active_camera_order)
         if num_cameras == 0 or len(extrinsics) % num_cameras != 0:
             print(
-                "[Align] cannot isolate reference-camera poses for TALO-style camera Sim(3); "
+                "[Align] cannot isolate configured cameras for camera-pose Sim(3); "
                 "using all camera poses"
             )
             return extrinsics
 
-        reference_camera = (
-            camera_pose_cfg.get("reference_camera")
-            or self.config.get("Model", {}).get("rig_aware", {}).get("reference_camera")
-            or self.loop_camera
-            or self.active_camera_order[0]
-        )
-        reference_key = _camera_key(reference_camera)
-        ref_idx = None
-        for idx, camera_name in enumerate(self.active_camera_order):
-            if _camera_key(camera_name) == reference_key:
-                ref_idx = idx
-                break
-        if ref_idx is None:
+        if selected_cameras is None:
+            if self._camera_pose_mode() == "talo_joint":
+                selected_cameras = [
+                    camera_pose_cfg.get("reference_camera")
+                    or self.config.get("Model", {}).get("rig_aware", {}).get("reference_camera")
+                    or self.loop_camera
+                    or self.active_camera_order[0]
+                ]
+            else:
+                return extrinsics
+
+        selected_cameras = _parse_camera_order(selected_cameras)
+        selected_indices = []
+        missing_cameras = []
+        for selected_camera in selected_cameras:
+            selected_key = _camera_key(selected_camera)
+            camera_idx = None
+            for idx, camera_name in enumerate(self.active_camera_order):
+                if _camera_key(camera_name) == selected_key:
+                    camera_idx = idx
+                    break
+            if camera_idx is None:
+                missing_cameras.append(selected_camera)
+            else:
+                selected_indices.append(camera_idx)
+
+        if missing_cameras:
             print(
-                f"[Align] reference camera '{reference_camera}' was not found in "
+                f"[Align] camera-pose Sim(3) cameras {missing_cameras} were not found in "
                 f"{self.active_camera_order}; using all camera poses"
             )
             return extrinsics
+        if not selected_indices:
+            return extrinsics
 
-        selected = extrinsics[ref_idx::num_cameras]
+        reshaped = extrinsics.reshape(-1, num_cameras, 4, 4)
+        selected = reshaped[:, selected_indices].reshape(-1, 4, 4)
+        selected_names = [self.active_camera_order[idx] for idx in selected_indices]
         print(
-            f"[Align] TALO-style camera Sim(3) uses reference camera "
-            f"'{self.active_camera_order[ref_idx]}' with {len(selected)} poses"
+            f"[Align] camera-pose Sim(3) uses cameras {selected_names} "
+            f"with {len(selected)} poses"
         )
         return selected
 
@@ -942,9 +961,8 @@ class VGGT_Long:
         extrinsics2 = np.asarray(
             chunk_data2["extrinsic"][chunk2_alignment_start:chunk2_alignment_end]
         )
-        if self._camera_pose_mode() == "talo_joint":
-            extrinsics1 = self._select_talo_camera_extrinsics(extrinsics1)
-            extrinsics2 = self._select_talo_camera_extrinsics(extrinsics2)
+        extrinsics1 = self._select_camera_pose_extrinsics(extrinsics1)
+        extrinsics2 = self._select_camera_pose_extrinsics(extrinsics2)
         return self._build_pose_anchor_constraints(extrinsics1, extrinsics2)
 
     def _build_range_pose_constraints(self, chunk_data, local_begin, local_end, loop_data, loop_begin, loop_end):
@@ -960,9 +978,8 @@ class VGGT_Long:
         extrinsics_loop = np.asarray(
             loop_data["extrinsic"][loop_begin:loop_end]
         )
-        if self._camera_pose_mode() == "talo_joint":
-            extrinsics_chunk = self._select_talo_camera_extrinsics(extrinsics_chunk)
-            extrinsics_loop = self._select_talo_camera_extrinsics(extrinsics_loop)
+        extrinsics_chunk = self._select_camera_pose_extrinsics(extrinsics_chunk)
+        extrinsics_loop = self._select_camera_pose_extrinsics(extrinsics_loop)
         return self._build_pose_anchor_constraints(extrinsics_chunk, extrinsics_loop)
 
     def get_loop_pairs(self):
