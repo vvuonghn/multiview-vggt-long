@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
+import os
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -13,10 +15,13 @@ CAMERA_LABELS = {
     "image_2": "left",
     "image_3": "right",
 }
-DEFAULT_PC_CAMERA_OFFSET = (0.0, 0.0, -8.0)
-DEFAULT_PC_FOV_SCALE = 0.65
+DEFAULT_PC_CAMERA_OFFSET = (0.0, 0.0, 0.0)
+DEFAULT_PC_FOV_SCALE = 1.0
 DEFAULT_MAX_DEPTH = 90.0
 DEFAULT_POINT_RADIUS = 1
+
+
+_WORKER_CTX = None
 
 
 def parse_camera_list(value: str) -> List[str]:
@@ -86,9 +91,14 @@ def load_txt_poses(path: Path) -> np.ndarray:
     data = np.loadtxt(path, dtype=np.float64)
     if data.ndim == 1:
         data = data[None, :]
-    if data.shape[1] != 16:
-        raise ValueError(f"Expected 16 columns in {path}, got {data.shape}")
-    return data.reshape(-1, 4, 4)
+    if data.shape[1] == 16:
+        return data.reshape(-1, 4, 4)
+    if data.shape[1] == 12:
+        poses = data.reshape(-1, 3, 4)
+        out = np.repeat(np.eye(4, dtype=np.float64)[None, :, :], len(poses), axis=0)
+        out[:, :3, :] = poses
+        return out
+    raise ValueError(f"Expected 12 or 16 columns in {path}, got {data.shape}")
 
 
 def load_pred_poses(pred_dir: Path, cameras: List[str]) -> Dict[str, np.ndarray]:
@@ -146,6 +156,18 @@ def load_pred_intrinsics(pred_dir: Path, cameras: List[str], frame_count: int) -
     return {}
 
 
+def load_gt_poses(gt_poses_dir: Path, sequence: str) -> np.ndarray | None:
+    pose_path = gt_poses_dir / f"{sequence}.txt"
+    if not pose_path.exists():
+        print(f"[vis_kitti] GT pose file not found: {pose_path}")
+        return None
+    poses = load_txt_poses(pose_path)
+    if len(poses) == 0:
+        print(f"[vis_kitti] GT pose file is empty: {pose_path}")
+        return None
+    return poses
+
+
 def average_rotation(rotation_a: np.ndarray, rotation_b: np.ndarray) -> np.ndarray:
     u, _, vt = np.linalg.svd(rotation_a + rotation_b)
     rotation = u @ vt
@@ -153,6 +175,40 @@ def average_rotation(rotation_a: np.ndarray, rotation_b: np.ndarray) -> np.ndarr
         u[:, -1] *= -1
         rotation = u @ vt
     return rotation
+
+
+def umeyama_similarity(src: np.ndarray, dst: np.ndarray) -> Tuple[float, np.ndarray, np.ndarray]:
+    if src.shape != dst.shape or src.ndim != 2 or src.shape[1] != 3:
+        raise ValueError("umeyama_similarity expects two arrays with shape (N, 3)")
+    if len(src) < 3:
+        raise ValueError("Need at least 3 points for similarity alignment")
+
+    src_mean = src.mean(axis=0)
+    dst_mean = dst.mean(axis=0)
+    src_centered = src - src_mean
+    dst_centered = dst - dst_mean
+    cov = (dst_centered.T @ src_centered) / len(src)
+    u, singular_values, vt = np.linalg.svd(cov)
+    d = np.eye(3, dtype=np.float64)
+    if np.linalg.det(u) * np.linalg.det(vt) < 0:
+        d[-1, -1] = -1.0
+    r = u @ d @ vt
+    var_src = np.mean(np.sum(src_centered * src_centered, axis=1))
+    scale = float(np.sum(singular_values * np.diag(d)) / max(var_src, 1e-12))
+    t = dst_mean - scale * (r @ src_mean)
+    return scale, r, t
+
+
+def align_gt_poses_to_pred(gt_poses: np.ndarray, pred_poses: np.ndarray) -> np.ndarray:
+    count = min(len(gt_poses), len(pred_poses))
+    if count < 3:
+        return gt_poses[:count]
+    src = gt_poses[:count, :3, 3]
+    dst = pred_poses[:count, :3, 3]
+    scale, rotation, translation = umeyama_similarity(src, dst)
+    aligned = gt_poses[:count].copy()
+    aligned[:, :3, 3] = (scale * (rotation @ src.T) + translation[:, None]).T
+    return aligned
 
 
 def center_pose_sequence(poses_by_camera: Dict[str, np.ndarray], cameras: List[str], frame_count: int) -> np.ndarray:
@@ -229,35 +285,45 @@ def normalize_xy(points: np.ndarray, size: Tuple[int, int], margin: int = 28) ->
     return np.round(xy).astype(np.int32), mins, np.array([scale, scale])
 
 
-def draw_trajectory_panel(poses_by_camera: Dict[str, np.ndarray], frame_idx: int, size: Tuple[int, int]) -> np.ndarray:
+def draw_trajectory_panel(
+    poses_by_camera: Dict[str, np.ndarray],
+    frame_idx: int,
+    size: Tuple[int, int],
+    gt_poses: np.ndarray | None = None,
+) -> np.ndarray:
     width, height = size
     panel = np.full((height, width, 3), 250, dtype=np.uint8)
     cv2.rectangle(panel, (0, 0), (width - 1, height - 1), (210, 214, 220), 1)
 
+    trajectories: List[Tuple[str, np.ndarray, Tuple[int, int, int]]] = []
+    colors = [(40, 100, 230), (40, 170, 80), (200, 80, 60), (150, 80, 180)]
+    for cam_idx, (camera, poses) in enumerate(poses_by_camera.items()):
+        trajectories.append((camera, poses, colors[cam_idx % len(colors)]))
+    if gt_poses is not None:
+        trajectories.append(("gt", gt_poses, (25, 25, 25)))
+
     points = []
-    for poses in poses_by_camera.values():
+    for _, poses, _ in trajectories:
         centers = poses[:, :3, 3]
         points.append(np.stack([centers[:, 0], centers[:, 2]], axis=1))
     all_points = np.concatenate(points, axis=0)
     all_xy, mins, scale = normalize_xy(all_points, (width, height), margin=34)
 
     offset = 0
-    colors = [(40, 100, 230), (40, 170, 80), (200, 80, 60), (150, 80, 180)]
-    for cam_idx, (camera, poses) in enumerate(poses_by_camera.items()):
+    for traj_idx, (camera, poses, color) in enumerate(trajectories):
         centers = poses[:, :3, 3]
         pts = np.stack([centers[:, 0], centers[:, 2]], axis=1)
         count = len(pts)
         xy = all_xy[offset : offset + count]
         offset += count
-        color = colors[cam_idx % len(colors)]
+        label = "ground truth" if camera == "gt" else CAMERA_LABELS.get(camera, camera)
         for i in range(1, count):
             cv2.line(panel, tuple(xy[i - 1]), tuple(xy[i]), color, 2, cv2.LINE_AA)
         idx = min(frame_idx, count - 1)
         if count > 0:
             cv2.circle(panel, tuple(xy[idx]), 6, color, -1, cv2.LINE_AA)
             cv2.circle(panel, tuple(xy[0]), 4, (40, 40, 40), -1, cv2.LINE_AA)
-        label = CAMERA_LABELS.get(camera, camera)
-        cv2.putText(panel, label, (18, 30 + cam_idx * 26), cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2, cv2.LINE_AA)
+        cv2.putText(panel, label, (18, 30 + traj_idx * 26), cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2, cv2.LINE_AA)
 
     cv2.putText(panel, "trajectory", (18, height - 18), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (30, 34, 40), 2, cv2.LINE_AA)
     return panel
@@ -420,6 +486,7 @@ def make_frame(
     tracks: Dict[str, Dict[str, Path]] | None,
     cameras: List[str],
     poses_by_camera: Dict[str, np.ndarray],
+    gt_poses: np.ndarray | None,
     center_poses: np.ndarray,
     center_intrinsics: np.ndarray | None,
     pointcloud: Tuple[np.ndarray, np.ndarray] | None,
@@ -452,7 +519,7 @@ def make_frame(
         bottom_h = height - 2 * pad
 
     panel_w = (width - 3 * pad) // 2
-    traj_panel = draw_trajectory_panel(poses_by_camera, frame_idx, (panel_w, bottom_h))
+    traj_panel = draw_trajectory_panel(poses_by_camera, frame_idx, (panel_w, bottom_h), gt_poses=gt_poses)
     canvas[bottom_y : bottom_y + bottom_h, pad : pad + panel_w] = traj_panel
 
     if pointcloud is not None:
@@ -484,9 +551,44 @@ def make_frame(
     return canvas
 
 
+def _init_worker(ctx: dict) -> None:
+    global _WORKER_CTX
+    _WORKER_CTX = ctx
+
+
+def _render_frame_worker(frame_idx: int) -> np.ndarray:
+    ctx = _WORKER_CTX
+    if ctx is None:
+        raise RuntimeError("Worker context was not initialized")
+    return make_frame(
+        frame_idx,
+        ctx["frame_count"],
+        ctx["stems"][frame_idx] if ctx["stems"] is not None else None,
+        ctx["tracks"],
+        ctx["cameras"],
+        ctx["poses_by_camera"],
+        ctx["gt_poses"],
+        ctx["center_poses"],
+        ctx["center_intrinsics"],
+        ctx["pointcloud"],
+        ctx["pc_camera_offset"],
+        ctx["pc_fov_scale"],
+        ctx["max_depth"],
+        ctx["point_radius"],
+        ctx["width"],
+        ctx["height"],
+    )
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Render a KITTI multiview reconstruction summary video.")
     parser.add_argument("--image_dir", type=Path, default=None, help="Optional KITTI sequence directory for rendering camera-image panels.")
+    parser.add_argument(
+        "--gt_poses_dir",
+        type=Path,
+        default=Path("data/kitti/poses"),
+        help="Directory containing KITTI odometry pose files like 07.txt.",
+    )
     parser.add_argument("--pred", type=Path, required=True, help="VGGT-Long run output directory.")
     parser.add_argument("--out", type=Path, default=None, help="Output MP4 path. Defaults to <pred>/kitti_multiview.mp4.")
     parser.add_argument("--cameras", default="image_2,image_3", help="Comma-separated KITTI camera folders.")
@@ -511,6 +613,12 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_PC_FOV_SCALE,
         help="Scale fx/fy for point-cloud rendering. Smaller values make the view wider.",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help="Number of worker processes for frame rendering. 0 uses all available CPUs.",
+    )
     parser.add_argument("--seed", type=int, default=7)
     return parser.parse_args()
 
@@ -534,6 +642,16 @@ def main() -> None:
     if frame_count <= 0:
         raise RuntimeError("No frames to render")
     center_poses = center_pose_sequence(poses_by_camera, cameras, frame_count)
+    sequence = args.pred.resolve().name
+    gt_poses = load_gt_poses(args.gt_poses_dir, sequence)
+    if gt_poses is not None:
+        frame_count = min(frame_count, len(gt_poses))
+        gt_poses = gt_poses[:frame_count]
+        gt_poses = align_gt_poses_to_pred(gt_poses, center_poses[:frame_count])
+        print(f"[vis_kitti] Loaded GT poses from {args.gt_poses_dir / f'{sequence}.txt'}")
+        center_poses = center_poses[:frame_count]
+    else:
+        center_poses = center_poses[:frame_count]
     intrinsics_by_camera = load_pred_intrinsics(args.pred, cameras, frame_count)
     center_intrinsics = center_intrinsic_sequence(intrinsics_by_camera, cameras, frame_count)
     if center_intrinsics is not None:
@@ -551,27 +669,59 @@ def main() -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     writer = open_video_writer(out_path, args.fps, (args.width, args.height))
 
-    for frame_idx in range(frame_count):
-        frame = make_frame(
-            frame_idx,
-            frame_count,
-            stems[frame_idx] if stems is not None else None,
-            tracks,
-            cameras,
-            poses_by_camera,
-            center_poses,
-            center_intrinsics,
-            pointcloud,
-            tuple(args.pc_camera_offset),
-            args.pc_fov_scale,
-            args.max_depth,
-            args.point_radius,
-            args.width,
-            args.height,
+    workers = os.cpu_count() if args.workers <= 0 else args.workers
+    workers = max(1, workers or 1)
+
+    if workers <= 1:
+        frame_iter = (
+            make_frame(
+                frame_idx,
+                frame_count,
+                stems[frame_idx] if stems is not None else None,
+                tracks,
+                cameras,
+                poses_by_camera,
+                gt_poses,
+                center_poses,
+                center_intrinsics,
+                pointcloud,
+                tuple(args.pc_camera_offset),
+                args.pc_fov_scale,
+                args.max_depth,
+                args.point_radius,
+                args.width,
+                args.height,
+            )
+            for frame_idx in range(frame_count)
         )
-        writer.write(np.ascontiguousarray(frame))
-        if frame_idx == 0 or (frame_idx + 1) % 50 == 0 or frame_idx + 1 == frame_count:
-            print(f"[vis_kitti] rendered {frame_idx + 1}/{frame_count}")
+        for frame_idx, frame in enumerate(frame_iter):
+            writer.write(np.ascontiguousarray(frame))
+            if frame_idx == 0 or (frame_idx + 1) % 50 == 0 or frame_idx + 1 == frame_count:
+                print(f"[vis_kitti] rendered {frame_idx + 1}/{frame_count}")
+    else:
+        print(f"[vis_kitti] rendering with {workers} worker processes")
+        ctx = {
+            "frame_count": frame_count,
+            "stems": stems,
+            "tracks": tracks,
+            "cameras": cameras,
+            "poses_by_camera": poses_by_camera,
+            "gt_poses": gt_poses,
+            "center_poses": center_poses,
+            "center_intrinsics": center_intrinsics,
+            "pointcloud": pointcloud,
+            "pc_camera_offset": tuple(args.pc_camera_offset),
+            "pc_fov_scale": args.pc_fov_scale,
+            "max_depth": args.max_depth,
+            "point_radius": args.point_radius,
+            "width": args.width,
+            "height": args.height,
+        }
+        with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker, initargs=(ctx,)) as pool:
+            for frame_idx, frame in enumerate(pool.map(_render_frame_worker, range(frame_count), chunksize=1)):
+                writer.write(np.ascontiguousarray(frame))
+                if frame_idx == 0 or (frame_idx + 1) % 50 == 0 or frame_idx + 1 == frame_count:
+                    print(f"[vis_kitti] rendered {frame_idx + 1}/{frame_count}")
     writer.release()
     print(f"[vis_kitti] saved {out_path}")
 
