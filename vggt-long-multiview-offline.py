@@ -1647,13 +1647,9 @@ class VGGT_Long:
         
         print('Done.')
 
-    def run(self, stop_after_preopt=False, optimize_only=False):
+    def run_stop_after_preopt(self):
         print(f"Loading images from {self.img_dir}...")
         self.load_image_list()
-
-        if optimize_only:
-            self.process_long_sequence(optimize_only=True)
-            return
 
         if self.loop_enable:
             self.get_loop_pairs()
@@ -1672,7 +1668,43 @@ class VGGT_Long:
             k, p2_matrix = extract_p2_k_matrix(calib_path)
             self.model.k = k
 
-        self.process_long_sequence(preopt_only=stop_after_preopt)
+        self.process_long_sequence(preopt_only=True)
+
+    def run_optimize_only(self):
+        print(f"Loading images from {self.img_dir}...")
+        self.load_image_list()
+        self.process_long_sequence(optimize_only=True)
+
+    def run_full(self):
+        print(f"Loading images from {self.img_dir}...")
+        self.load_image_list()
+
+        if self.loop_enable:
+            self.get_loop_pairs()
+
+            if self.useDBoW:
+                self.retrieval.close()  # Save CPU Memory
+                gc.collect()
+            else:
+                del self.loop_detector  # Save GPU Memory
+        torch.cuda.empty_cache()
+        print('Loading model...')
+        self.model.load()
+
+        if self.config['Model']['calib']:
+            calib_path = Path(self.img_dir).parent / 'calib.txt'
+            k, p2_matrix = extract_p2_k_matrix(calib_path)
+            self.model.k = k
+
+        self.process_long_sequence()
+
+    def run(self, stop_after_preopt=False, optimize_only=False):
+        if optimize_only:
+            self.run_optimize_only()
+        elif stop_after_preopt:
+            self.run_stop_after_preopt()
+        else:
+            self.run_full()
 
     def build_aligned_camera_poses(self):
         all_poses = [None] * len(self.img_list)
@@ -1927,26 +1959,52 @@ if __name__ == '__main__':
     if config['Model']['align_method'] == 'numba':
         warmup_numba()
 
-    vggt_long = VGGT_Long(
-        image_dir,
-        save_dir,
-        config,
-        camera_order=camera_order,
-        loop_camera=loop_camera,
-        traj_camera=traj_camera,
-        use_sky_mask=not disable_sky_mask,
-    )
-    vggt_long.run(stop_after_preopt=args.stop_after_preopt, optimize_only=args.optimize_only)
-    if not args.stop_after_preopt and not args.optimize_only:
-        vggt_long.close()
-
-    del vggt_long
-    torch.cuda.empty_cache()
-    gc.collect()
-
     if args.stop_after_preopt:
+        vggt_long = VGGT_Long(
+            image_dir,
+            save_dir,
+            config,
+            camera_order=camera_order,
+            loop_camera=loop_camera,
+            traj_camera=traj_camera,
+            use_sky_mask=not disable_sky_mask,
+        )
+        vggt_long.run_stop_after_preopt()
+        del vggt_long
+        torch.cuda.empty_cache()
+        gc.collect()
         print("Pre-opt cache is ready. Run again with --optimize_only and the same --save_dir.")
         sys.exit()
+
+    if args.optimize_only:
+        vggt_long = VGGT_Long(
+            image_dir,
+            save_dir,
+            config,
+            camera_order=camera_order,
+            loop_camera=loop_camera,
+            traj_camera=traj_camera,
+            use_sky_mask=not disable_sky_mask,
+        )
+        vggt_long.run_optimize_only()
+        del vggt_long
+        torch.cuda.empty_cache()
+        gc.collect()
+    else:
+        vggt_long = VGGT_Long(
+            image_dir,
+            save_dir,
+            config,
+            camera_order=camera_order,
+            loop_camera=loop_camera,
+            traj_camera=traj_camera,
+            use_sky_mask=not disable_sky_mask,
+        )
+        vggt_long.run_full()
+        vggt_long.close()
+        del vggt_long
+        torch.cuda.empty_cache()
+        gc.collect()
 
     all_ply_path = os.path.join(save_dir, f'pcd/combined_pcd.ply')
     input_dir = os.path.join(save_dir, f'pcd')

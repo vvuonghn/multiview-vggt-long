@@ -48,11 +48,11 @@ for scene in "${scene_ls[@]}"; do
 
             # Step 1b: run Sim3/Rig-aware optimization from cache and write final outputs.
             # Comment this command while generating only the pre-opt cache.
-            python vggt-long-multiview-offline.py \
-                --image_dir "${image_dir}" \
-                --config "${config_path}" \
-                --save_dir "${scene_run_dir}" \
-                --optimize_only # add --disable_sky_mask here to skip sky masking
+            # python vggt-long-multiview-offline.py \
+            #     --image_dir "${image_dir}" \
+            #     --config "${config_path}" \
+            #     --save_dir "${scene_run_dir}" \
+            #     --optimize_only # add --disable_sky_mask here to skip sky masking
 
             # Step 2: evaluate directly from combined_pcd.ply and camera_poses_all_views.txt.
             # With both Step 1a and Step 1b run on the same scene_run_dir, this report
