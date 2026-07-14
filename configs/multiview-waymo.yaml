@@ -22,7 +22,7 @@ Model:
       weight: 0.5
     camera_pose:
       weight: 0.5
-      cameras: "FRONT,FRONT_LEFT,FRONT_RIGHT,SIDE_LEFT,SIDE_RIGHT"
+      cameras: "FRONT"
       use_rotation_anchors: true
       translation_anchor_weight: 1.0
       rotation_anchor_weight: 0.35
