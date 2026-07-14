@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export CUDA_VISIBLE_DEVICES=1
+export CUDA_VISIBLE_DEVICES=0
 
 data_root="/home/vuongho/workplace/dataset/avg-kitti/dataset/sequences"
 output_root="exps/kitti-multiview"
