@@ -12,6 +12,10 @@ traj_camera="image_2"
 video_fps=8
 video_width=1920
 video_height=1080
+pc_camera_offset="0 0 -8"
+pc_fov_scale=0.65
+pc_max_depth=90
+pc_point_radius=1
 run_time="$(date '+%Y-%m-%d-%H-%M-%S')"
 run_root="${output_root}/${run_time}"
 
@@ -50,5 +54,9 @@ for scene in "${scene_ls[@]}"; do
         --cameras "${camera_order}" \
         --fps "${video_fps}" \
         --width "${video_width}" \
-        --height "${video_height}"
+        --height "${video_height}" \
+        --pc-camera-offset ${pc_camera_offset} \
+        --pc-fov-scale "${pc_fov_scale}" \
+        --max-depth "${pc_max_depth}" \
+        --point-radius "${pc_point_radius}"
 done

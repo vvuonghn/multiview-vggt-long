@@ -13,6 +13,10 @@ CAMERA_LABELS = {
     "image_2": "left",
     "image_3": "right",
 }
+DEFAULT_PC_CAMERA_OFFSET = (0.0, 0.0, -8.0)
+DEFAULT_PC_FOV_SCALE = 0.65
+DEFAULT_MAX_DEPTH = 90.0
+DEFAULT_POINT_RADIUS = 1
 
 
 def parse_camera_list(value: str) -> List[str]:
@@ -104,6 +108,109 @@ def load_pred_poses(pred_dir: Path, cameras: List[str]) -> Dict[str, np.ndarray]
         raise FileNotFoundError(f"Could not find {all_views} or {traj_path}")
     poses = load_txt_poses(traj_path)
     return {cameras[0]: poses}
+
+
+def load_txt_intrinsics(path: Path) -> np.ndarray:
+    data = np.loadtxt(path, dtype=np.float64)
+    if data.ndim == 1:
+        data = data[None, :]
+    if data.shape[1] != 4:
+        raise ValueError(f"Expected 4 columns in {path}, got {data.shape}")
+    return data
+
+
+def intrinsic4_to_matrix(values: np.ndarray) -> np.ndarray:
+    fx, fy, cx, cy = np.asarray(values, dtype=np.float64).reshape(4)
+    return np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def load_pred_intrinsics(pred_dir: Path, cameras: List[str], frame_count: int) -> Dict[str, np.ndarray]:
+    all_views = pred_dir / "intrinsic_all_views.txt"
+    if all_views.exists():
+        intrinsics = load_txt_intrinsics(all_views)
+        if intrinsics.shape[0] % len(cameras) != 0:
+            raise ValueError(f"{all_views} has {intrinsics.shape[0]} rows, not divisible by {len(cameras)} cameras")
+        available_frames = intrinsics.shape[0] // len(cameras)
+        count = min(frame_count, available_frames)
+        return {
+            camera: intrinsics[np.arange(count) * len(cameras) + camera_idx]
+            for camera_idx, camera in enumerate(cameras)
+        }
+
+    traj_path = pred_dir / "intrinsic.txt"
+    if traj_path.exists():
+        intrinsics = load_txt_intrinsics(traj_path)
+        return {cameras[0]: intrinsics[:frame_count]}
+
+    print("[vis_kitti] intrinsic files missing; using synthetic point-cloud camera intrinsics.")
+    return {}
+
+
+def average_rotation(rotation_a: np.ndarray, rotation_b: np.ndarray) -> np.ndarray:
+    u, _, vt = np.linalg.svd(rotation_a + rotation_b)
+    rotation = u @ vt
+    if np.linalg.det(rotation) < 0:
+        u[:, -1] *= -1
+        rotation = u @ vt
+    return rotation
+
+
+def center_pose_sequence(poses_by_camera: Dict[str, np.ndarray], cameras: List[str], frame_count: int) -> np.ndarray:
+    left = poses_by_camera[cameras[0]][:frame_count]
+    right = poses_by_camera[cameras[1]][:frame_count] if len(cameras) > 1 and cameras[1] in poses_by_camera else left
+    centers = np.empty_like(left)
+    for idx in range(frame_count):
+        centers[idx] = np.eye(4, dtype=np.float64)
+        centers[idx, :3, :3] = average_rotation(left[idx, :3, :3], right[idx, :3, :3])
+        centers[idx, :3, 3] = 0.5 * (left[idx, :3, 3] + right[idx, :3, 3])
+    return centers
+
+
+def center_intrinsic_sequence(
+    intrinsics_by_camera: Dict[str, np.ndarray],
+    cameras: List[str],
+    frame_count: int,
+) -> np.ndarray | None:
+    if cameras[0] not in intrinsics_by_camera:
+        return None
+    left = intrinsics_by_camera[cameras[0]][:frame_count]
+    right = intrinsics_by_camera.get(cameras[1], left)[:frame_count] if len(cameras) > 1 else left
+    count = min(len(left), len(right), frame_count)
+    return 0.5 * (left[:count] + right[:count])
+
+
+def apply_local_camera_offset(cam2world: np.ndarray, offset: Tuple[float, float, float]) -> np.ndarray:
+    pose = cam2world.copy()
+    pose[:3, 3] = pose[:3, 3] + pose[:3, :3] @ np.asarray(offset, dtype=np.float64)
+    return pose
+
+
+def scale_camera_fov(K: np.ndarray, fov_scale: float) -> np.ndarray:
+    if fov_scale <= 0:
+        raise ValueError(f"--pc-fov-scale must be positive, got {fov_scale}")
+    out = K.copy()
+    out[0, 0] *= fov_scale
+    out[1, 1] *= fov_scale
+    return out
+
+
+def scale_intrinsic_to_canvas(K: np.ndarray, canvas_size: Tuple[int, int]) -> np.ndarray:
+    target_w, target_h = canvas_size
+    source_w = max(1.0, float(K[0, 2] * 2.0))
+    source_h = max(1.0, float(K[1, 2] * 2.0))
+    out = K.copy()
+    out[0, :] *= target_w / source_w
+    out[1, :] *= target_h / source_h
+    return out
+
+
+def synthetic_intrinsic(size: Tuple[int, int]) -> np.ndarray:
+    width, height = size
+    focal = 0.9 * max(width, height)
+    return np.array(
+        [[focal, 0.0, width * 0.5], [0.0, focal, height * 0.5], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
 
 
 def normalize_xy(points: np.ndarray, size: Tuple[int, int], margin: int = 28) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -198,6 +305,83 @@ def open_video_writer(out_path: Path, fps: float, size: Tuple[int, int]) -> cv2.
     raise RuntimeError(f"Could not open video writer for {out_path}")
 
 
+def project_points(
+    points_world: np.ndarray,
+    cam2world: np.ndarray,
+    K: np.ndarray,
+    image_shape: Tuple[int, int],
+    max_depth: float,
+    colors: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    height, width = image_shape
+    world2cam = np.linalg.inv(cam2world).astype(np.float32)
+    points = points_world.astype(np.float32, copy=False)
+    points_cam = points @ world2cam[:3, :3].T + world2cam[:3, 3]
+    z = points_cam[:, 2]
+    valid = (z > 0.5) & (z < max_depth)
+    points_cam = points_cam[valid]
+    z = z[valid]
+    colors = colors[valid]
+    K32 = K.astype(np.float32, copy=False)
+    uv = points_cam @ K32.T
+    uv = uv[:, :2] / uv[:, 2:3]
+    valid_uv = (
+        (uv[:, 0] >= 0)
+        & (uv[:, 0] < width)
+        & (uv[:, 1] >= 0)
+        & (uv[:, 1] < height)
+        & np.isfinite(uv).all(axis=1)
+    )
+    return uv[valid_uv].astype(np.int32), z[valid_uv].astype(np.float32), colors[valid_uv]
+
+
+def draw_rgb_points(image: np.ndarray, uv: np.ndarray, depth: np.ndarray, colors: np.ndarray, radius: int) -> None:
+    if len(uv) == 0:
+        return
+    order = np.argsort(depth)[::-1]
+    if radius <= 1:
+        uv_ordered = uv[order]
+        colors_ordered = colors[order]
+        image[uv_ordered[:, 1], uv_ordered[:, 0]] = colors_ordered
+        return
+    for idx in order:
+        cv2.circle(
+            image,
+            (int(uv[idx, 0]), int(uv[idx, 1])),
+            radius,
+            tuple(int(c) for c in colors[idx]),
+            thickness=-1,
+            lineType=cv2.LINE_AA,
+        )
+
+
+def draw_pointcloud_pov(
+    points: np.ndarray,
+    colors: np.ndarray,
+    cam2world: np.ndarray,
+    K: np.ndarray,
+    size: Tuple[int, int],
+    max_depth: float,
+    radius: int,
+) -> np.ndarray:
+    width, height = size
+    panel = np.full((height, width, 3), 255, dtype=np.uint8)
+    uv, depth, visible_colors = project_points(points, cam2world, K, (height, width), max_depth, colors)
+    draw_rgb_points(panel, uv, depth, visible_colors, radius)
+    cv2.rectangle(panel, (0, 0), (width - 1, height - 1), (210, 214, 220), 1)
+    cv2.putText(
+        panel,
+        f"point cloud POV ({len(uv):,} pts)",
+        (18, height - 18),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.65,
+        (30, 34, 40),
+        2,
+        cv2.LINE_AA,
+    )
+    return panel
+
+
 def draw_pointcloud_topdown(points: np.ndarray, colors: np.ndarray, poses: np.ndarray, frame_idx: int, size: Tuple[int, int]) -> np.ndarray:
     width, height = size
     panel = np.full((height, width, 3), 250, dtype=np.uint8)
@@ -236,7 +420,13 @@ def make_frame(
     tracks: Dict[str, Dict[str, Path]] | None,
     cameras: List[str],
     poses_by_camera: Dict[str, np.ndarray],
+    center_poses: np.ndarray,
+    center_intrinsics: np.ndarray | None,
     pointcloud: Tuple[np.ndarray, np.ndarray] | None,
+    pc_camera_offset: Tuple[float, float, float],
+    pc_fov_scale: float,
+    max_depth: float,
+    point_radius: int,
     width: int,
     height: int,
 ) -> np.ndarray:
@@ -266,13 +456,23 @@ def make_frame(
     canvas[bottom_y : bottom_y + bottom_h, pad : pad + panel_w] = traj_panel
 
     if pointcloud is not None:
-        ref_camera = cameras[0]
-        pc_panel = draw_pointcloud_topdown(
+        pc_pose = apply_local_camera_offset(center_poses[frame_idx], pc_camera_offset)
+        if center_intrinsics is not None and frame_idx < len(center_intrinsics):
+            pc_K = scale_intrinsic_to_canvas(
+                intrinsic4_to_matrix(center_intrinsics[frame_idx]),
+                (panel_w, bottom_h),
+            )
+        else:
+            pc_K = synthetic_intrinsic((panel_w, bottom_h))
+        pc_K = scale_camera_fov(pc_K, pc_fov_scale)
+        pc_panel = draw_pointcloud_pov(
             pointcloud[0],
             pointcloud[1],
-            poses_by_camera[ref_camera],
-            frame_idx,
+            pc_pose,
+            pc_K,
             (panel_w, bottom_h),
+            max_depth,
+            point_radius,
         )
     else:
         pc_panel = np.full((bottom_h, panel_w, 3), 250, dtype=np.uint8)
@@ -295,6 +495,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--height", type=int, default=1080)
     parser.add_argument("--max-frames", type=int, default=0, help="Limit rendered frames. <=0 renders all common timestamps.")
     parser.add_argument("--max-points", type=int, default=250000, help="Max PLY points for top-down panel. <=0 keeps all points.")
+    parser.add_argument("--max-depth", type=float, default=DEFAULT_MAX_DEPTH)
+    parser.add_argument("--point-radius", type=int, default=DEFAULT_POINT_RADIUS)
+    parser.add_argument(
+        "--pc-camera-offset",
+        type=float,
+        nargs=3,
+        default=DEFAULT_PC_CAMERA_OFFSET,
+        metavar=("X", "Y", "Z"),
+        help="Virtual point-cloud camera offset in stereo-center local coordinates.",
+    )
+    parser.add_argument(
+        "--pc-fov-scale",
+        type=float,
+        default=DEFAULT_PC_FOV_SCALE,
+        help="Scale fx/fy for point-cloud rendering. Smaller values make the view wider.",
+    )
     parser.add_argument("--seed", type=int, default=7)
     return parser.parse_args()
 
@@ -317,6 +533,12 @@ def main() -> None:
         frame_count = min(frame_count, args.max_frames)
     if frame_count <= 0:
         raise RuntimeError("No frames to render")
+    center_poses = center_pose_sequence(poses_by_camera, cameras, frame_count)
+    intrinsics_by_camera = load_pred_intrinsics(args.pred, cameras, frame_count)
+    center_intrinsics = center_intrinsic_sequence(intrinsics_by_camera, cameras, frame_count)
+    if center_intrinsics is not None:
+        frame_count = min(frame_count, len(center_intrinsics))
+        center_poses = center_poses[:frame_count]
 
     ply_path = args.pred / "pcd" / "combined_pcd.ply"
     pointcloud = try_load_ply(ply_path, args.max_points, args.seed)
@@ -337,7 +559,13 @@ def main() -> None:
             tracks,
             cameras,
             poses_by_camera,
+            center_poses,
+            center_intrinsics,
             pointcloud,
+            tuple(args.pc_camera_offset),
+            args.pc_fov_scale,
+            args.max_depth,
+            args.point_radius,
             args.width,
             args.height,
         )
