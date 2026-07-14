@@ -49,7 +49,7 @@ def load_our_scores(exp_root, metric_group, metric_keys):
             scores[seq] = None
             continue
 
-        metrics_path = seq_dir / "eval_metrics.json"
+        metrics_path = find_eval_metrics_path(seq_dir)
         if not metrics_path.is_file():
             scores[seq] = None
             continue
@@ -60,6 +60,19 @@ def load_our_scores(exp_root, metric_group, metric_keys):
         scores[seq] = tuple(metrics_data[metric_group][key] for key in metric_keys)
 
     return scores
+
+
+def find_eval_metrics_path(seq_dir):
+    candidates = [
+        seq_dir / "eval_metrics.json",
+        seq_dir / "optimize" / "eval_metrics.json",
+    ]
+
+    for path in candidates:
+        if path.is_file():
+            return path
+
+    return candidates[0]
 
 
 def build_our_reports(exp_root):
