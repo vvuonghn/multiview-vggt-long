@@ -892,6 +892,18 @@ def init_worker() -> None:
     cv2.setNumThreads(1)
 
 
+def open_video_writer(out_path: Path, fps: float, size: Tuple[int, int]) -> cv2.VideoWriter:
+    suffix = out_path.suffix.lower()
+    codec_candidates = ["avc1", "H264", "x264", "mp4v"] if suffix == ".mp4" else ["MJPG", "XVID"]
+    for codec in codec_candidates:
+        writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*codec), fps, size)
+        if writer.isOpened():
+            print(f"[vis_waymo] using video codec {codec}")
+            return writer
+        writer.release()
+    raise RuntimeError(f"Could not open VideoWriter for {out_path}")
+
+
 def main() -> None:
     args = parse_args()
     gt_dir = args.gt.expanduser().resolve()
@@ -927,14 +939,7 @@ def main() -> None:
     pred_points, pred_colors = sample(pred_points, pred_colors, args.max_pred_points, args.seed + 1)
 
     K = load_intrinsic(gt_dir, args.pov_camera)
-    writer = cv2.VideoWriter(
-        str(out_path),
-        cv2.VideoWriter_fourcc(*"mp4v"),
-        args.fps,
-        (args.width, args.height),
-    )
-    if not writer.isOpened():
-        raise RuntimeError(f"Could not open VideoWriter for {out_path}")
+    writer = open_video_writer(out_path, args.fps, (args.width, args.height))
 
     print(f"Frames: {frame_count}")
     print(f"GT points shown: {len(gt_points):,}")

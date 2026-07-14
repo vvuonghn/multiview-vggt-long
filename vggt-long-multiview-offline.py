@@ -14,6 +14,7 @@ os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 import gc
 import sys
 import json
+import hashlib
 
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -385,21 +386,41 @@ class VGGT_Long:
         self.traj_camera = traj_camera
         self.loop_index_to_global = []
         self.loop_detection_dir = None
-        self.output_dir = save_dir
+        offline_config = self.config.get('Offline', {})
+        build_features_config = offline_config.get('build_features', {})
+        optimize_config = offline_config.get('optimize', {})
 
-        self.result_unaligned_dir = os.path.join(save_dir, '_tmp_results_unaligned')
-        self.result_aligned_dir = os.path.join(save_dir, '_tmp_results_aligned')
-        self.result_loop_dir = os.path.join(save_dir, '_tmp_results_loop')
-        self.pcd_dir = os.path.join(save_dir, 'pcd')
-        self.pcd_unaligned_dir = os.path.join(save_dir, 'pcd_unaligned')
-        os.makedirs(self.result_unaligned_dir, exist_ok=True)
-        os.makedirs(self.result_aligned_dir, exist_ok=True)
-        os.makedirs(self.result_loop_dir, exist_ok=True)
-        os.makedirs(self.pcd_dir, exist_ok=True)
-        os.makedirs(self.pcd_unaligned_dir, exist_ok=True)
+        self.run_root_dir = save_dir
+        self.build_features_dir = os.path.join(save_dir, build_features_config.get('root_dir', 'build_features'))
+        self.optimize_dir = os.path.join(save_dir, optimize_config.get('output_dir', 'optimize'))
+        self.output_dir = self.optimize_dir
+
+        self.loop_feature_dir = os.path.join(
+            save_dir,
+            build_features_config.get('loop_feature_dir', 'build_features/loop_features'),
+        )
+        self.vggt_cache_dir = os.path.join(
+            save_dir,
+            build_features_config.get('vggt_dir', 'build_features/vggt'),
+        )
+        self.result_unaligned_dir = os.path.join(self.vggt_cache_dir, 'chunks')
+        self.pcd_unaligned_dir = os.path.join(self.vggt_cache_dir, 'pcd_unaligned')
+        self.result_aligned_dir = os.path.join(
+            save_dir,
+            optimize_config.get('aligned_chunk_dir', 'optimize/aligned_chunks'),
+        )
+        self.result_loop_dir = os.path.join(
+            save_dir,
+            optimize_config.get('loop_chunk_dir', 'optimize/loop_chunks'),
+        )
+        self.pcd_dir = os.path.join(
+            save_dir,
+            optimize_config.get('pcd_dir', 'optimize/pcd'),
+        )
         
         self.all_camera_poses = []
         self.all_camera_intrinsics = [] 
+        self.save_unaligned_pcd = bool(build_features_config.get('save_unaligned_pcd', True))
         
         self.delete_temp_files = self.config['Model']['delete_temp_files']
 
@@ -550,7 +571,8 @@ class VGGT_Long:
         if not self.is_multiview or self.chunk_indices is None:
             return
 
-        manifest_path = os.path.join(self.output_dir, "multiview_frame_manifest.csv")
+        manifest_path = os.path.join(self.vggt_cache_dir, "multiview_frame_manifest.csv")
+        os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
         with open(manifest_path, "w") as f:
             f.write("pcd_file,chunk_idx,time_idx,stem,image_names_ordered\n")
             num_cameras = len(self.active_camera_order)
@@ -578,7 +600,8 @@ class VGGT_Long:
         if not self.is_multiview or self.chunk_indices is None:
             return
 
-        manifest_path = os.path.join(self.output_dir, "chunk_manifest.txt")
+        manifest_path = os.path.join(self.vggt_cache_dir, "chunk_manifest.txt")
+        os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
         with open(manifest_path, "w") as f:
             f.write(f"camera_order: {','.join(self.active_camera_order)}\n")
             f.write(f"chunk_size_images: {self.chunk_size}\n")
@@ -650,7 +673,7 @@ class VGGT_Long:
         return None
 
     def _prepare_loop_detection_dir(self, loop_paths):
-        loop_dir = os.path.join(self.output_dir, "_tmp_loop_images")
+        loop_dir = os.path.join(self.build_features_dir, "_tmp_loop_images")
         os.makedirs(loop_dir, exist_ok=True)
 
         for filename in os.listdir(loop_dir):
@@ -1065,6 +1088,7 @@ class VGGT_Long:
             filename = f"chunk_{chunk_idx}.npy"
         
         save_path = os.path.join(save_dir, filename)
+        os.makedirs(save_dir, exist_ok=True)
                     
         if not is_loop and range_2 is None:
             extrinsics = predictions['extrinsic']
@@ -1080,8 +1104,15 @@ class VGGT_Long:
 
         save_start = time.perf_counter()
         np.save(save_path, predictions)
-        print(f"[Timing][{chunk_label}] save npy: {time.perf_counter() - save_start:.3f}s")
         if not is_loop and range_2 is None:
+            self.record_cache_file(
+                "vggt_chunks",
+                f"chunk_{chunk_idx}",
+                save_path,
+                predictions["world_points"],
+            )
+        print(f"[Timing][{chunk_label}] save npy: {time.perf_counter() - save_start:.3f}s")
+        if self.save_unaligned_pcd and not is_loop and range_2 is None:
             pcd_start = time.perf_counter()
             self.save_chunk_pointcloud(predictions, chunk_idx, self.pcd_unaligned_dir)
             print(f"[Timing][{chunk_label}] save pointcloud: {time.perf_counter() - pcd_start:.3f}s")
@@ -1140,12 +1171,20 @@ class VGGT_Long:
 
             save_start = time.perf_counter()
             save_path = os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx}.npy")
+            os.makedirs(os.path.dirname(save_path), exist_ok=True)
             np.save(save_path, predictions)
+            self.record_cache_file(
+                "vggt_chunks",
+                f"chunk_{chunk_idx}",
+                save_path,
+                predictions["world_points"],
+            )
             print(f"[Timing][{chunk_label}] save npy: {time.perf_counter() - save_start:.3f}s")
 
-            pcd_start = time.perf_counter()
-            self.save_chunk_pointcloud(predictions, chunk_idx, self.pcd_unaligned_dir)
-            print(f"[Timing][{chunk_label}] save pointcloud: {time.perf_counter() - pcd_start:.3f}s")
+            if self.save_unaligned_pcd:
+                pcd_start = time.perf_counter()
+                self.save_chunk_pointcloud(predictions, chunk_idx, self.pcd_unaligned_dir)
+                print(f"[Timing][{chunk_label}] save pointcloud: {time.perf_counter() - pcd_start:.3f}s")
 
         print(f"[Timing][batch {chunk_indices[0]}-{chunk_indices[-1]}] total: {time.perf_counter() - batch_timer:.3f}s")
 
@@ -1192,6 +1231,7 @@ class VGGT_Long:
             predictions["mask"] = predictions["mask"].squeeze().astype(bool) & valid_mask
 
     def save_chunk_pointcloud(self, chunk_data, chunk_number, output_dir):
+        os.makedirs(output_dir, exist_ok=True)
         points = chunk_data['world_points'].reshape(-1, 3)
         colors = (chunk_data['images'].transpose(0, 2, 3, 1).reshape(-1, 3) * 255).astype(np.uint8)
         confs = chunk_data['world_points_conf'].reshape(-1)
@@ -1219,7 +1259,221 @@ class VGGT_Long:
         )
 
     def _preopt_metadata_path(self):
-        return os.path.join(self.output_dir, "preopt_cache_metadata.json")
+        return os.path.join(self.vggt_cache_dir, "preopt_cache_metadata.json")
+
+    def _loop_feature_cache_path(self):
+        return os.path.join(self.build_features_dir, "loop_feature_cache.pt")
+
+    def _loop_feature_root(self):
+        return self.loop_feature_dir
+
+    def _file_sha256(self, path, chunk_size=1024 * 1024):
+        digest = hashlib.sha256()
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(chunk_size)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _cache_integrity_path(self):
+        return os.path.join(self.build_features_dir, "cache_integrity.json")
+
+    def load_cache_integrity(self):
+        path = self._cache_integrity_path()
+        if not os.path.exists(path):
+            return {"version": 1, "loop_features": {}, "vggt_chunks": {}}
+        with open(path, "r") as f:
+            return json.load(f)
+
+    def save_cache_integrity(self, integrity):
+        path = self._cache_integrity_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(integrity, f, indent=2)
+
+    def record_cache_file(self, group, key, path, tensor_or_array=None):
+        integrity = self.load_cache_integrity()
+        integrity.setdefault(group, {})
+        record = {
+            "path": os.path.relpath(path, self.build_features_dir),
+            "sha256": self._file_sha256(path),
+        }
+        if tensor_or_array is not None:
+            record["shape"] = list(tensor_or_array.shape)
+            record["dtype"] = str(tensor_or_array.dtype)
+        integrity[group][key] = record
+        self.save_cache_integrity(integrity)
+
+    def verify_cache_file(self, group, key, path, tensor_or_array=None):
+        integrity = self.load_cache_integrity()
+        record = integrity.get(group, {}).get(key)
+        if record is None:
+            raise FileNotFoundError(
+                f"Missing cache integrity record for {group}:{key}. "
+                "Run --build_features again to regenerate cache metadata."
+            )
+        actual_hash = self._file_sha256(path)
+        if actual_hash != record.get("sha256"):
+            raise ValueError(
+                f"Cache hash mismatch for {group}:{key}: {path}\n"
+                f"expected {record.get('sha256')}\n"
+                f"actual   {actual_hash}"
+            )
+        if tensor_or_array is not None:
+            actual_shape = list(tensor_or_array.shape)
+            actual_dtype = str(tensor_or_array.dtype)
+            if actual_shape != record.get("shape"):
+                raise ValueError(
+                    f"Cache shape mismatch for {group}:{key}: expected {record.get('shape')}, got {actual_shape}"
+                )
+            if actual_dtype != record.get("dtype"):
+                raise ValueError(
+                    f"Cache dtype mismatch for {group}:{key}: expected {record.get('dtype')}, got {actual_dtype}"
+                )
+
+    def build_loop_feature_cache(self):
+        if self.useDBoW:
+            raise NotImplementedError("--build_features currently supports the DINO/SALAD loop detector, not DBoW.")
+
+        loop_image_paths, loop_index_to_global = self._get_loop_camera_paths()
+        if self.is_multiview:
+            print(
+                f"Building loop feature cache on camera '{self.loop_camera}' "
+                f"with {len(loop_image_paths)} images"
+            )
+            loop_image_dir = self._prepare_loop_detection_dir(loop_image_paths)
+        else:
+            loop_image_dir = self.img_dir
+
+        loop_info_save_path = os.path.join(self.build_features_dir, "loop_closures.txt")
+        os.makedirs(os.path.dirname(loop_info_save_path), exist_ok=True)
+        self.loop_detector = LoopDetector(
+            image_dir=loop_image_dir,
+            output=loop_info_save_path,
+            config=self.config
+        )
+        self.loop_detector.load_model()
+        self.loop_detector.get_image_paths()
+        descriptors = self.loop_detector.extract_descriptors()
+        if self.loop_detection_dir and os.path.isdir(self.loop_detection_dir):
+            shutil.rmtree(self.loop_detection_dir)
+            self.loop_detection_dir = None
+
+        feature_root = self._loop_feature_root()
+        camera_feature_dir = os.path.join(feature_root, self.loop_camera)
+        os.makedirs(camera_feature_dir, exist_ok=True)
+
+        used_names = set()
+        descriptors = descriptors.cpu()
+        for loop_idx, image_path in enumerate(loop_image_paths):
+            stem = Path(image_path).stem
+            filename = f"{stem}.pt"
+            if filename in used_names:
+                filename = f"{loop_idx:06d}_{stem}.pt"
+            used_names.add(filename)
+
+            descriptor = descriptors[loop_idx].contiguous()
+            feature_path = os.path.join(camera_feature_dir, filename)
+            torch.save(descriptor, feature_path)
+            self.record_cache_file(
+                "loop_features",
+                f"{self.loop_camera}/{stem}",
+                feature_path,
+                descriptor,
+            )
+        print(f"Loop feature cache saved under {feature_root}")
+
+    def detect_loop_pairs_from_feature_cache(self):
+        if self.useDBoW:
+            raise NotImplementedError("--optimize from feature cache currently supports the DINO/SALAD loop detector, not DBoW.")
+
+        loop_image_paths, loop_index_to_global = self._get_loop_camera_paths()
+        camera_feature_dir = os.path.join(self._loop_feature_root(), self.loop_camera)
+        if os.path.isdir(camera_feature_dir):
+            feature_paths = []
+            image_path_labels = []
+            for image_path in loop_image_paths:
+                stem = Path(image_path).stem
+                feature_path = os.path.join(camera_feature_dir, f"{stem}.pt")
+                if not os.path.exists(feature_path):
+                    raise FileNotFoundError(
+                        f"Missing loop feature for image stem '{stem}': {feature_path}. "
+                        "Run --build_features with the same image set first."
+                    )
+                feature_paths.append(feature_path)
+                image_path_labels.append(Path(stem))
+            descriptors = []
+            for image_path, feature_path in zip(loop_image_paths, feature_paths):
+                descriptor = torch.load(feature_path, map_location="cpu")
+                stem = Path(image_path).stem
+                self.verify_cache_file(
+                    "loop_features",
+                    f"{self.loop_camera}/{stem}",
+                    feature_path,
+                    descriptor,
+                )
+                descriptors.append(descriptor)
+            descriptor_tensor = torch.stack(descriptors, dim=0)
+        else:
+            cache_path = self._loop_feature_cache_path()
+            if not os.path.exists(cache_path):
+                raise FileNotFoundError(
+                    f"Loop feature cache not found: {camera_feature_dir} or {cache_path}. "
+                    "Run once with --build_features first."
+                )
+            cache = torch.load(cache_path, map_location="cpu")
+            self.loop_camera = cache.get("loop_camera", self.loop_camera)
+            descriptors_by_camera = cache["descriptors"]
+            if not isinstance(descriptors_by_camera, dict):
+                # Backward compatibility for older cache files.
+                descriptors_by_camera = {self.loop_camera: descriptors_by_camera}
+
+            if self.loop_camera not in descriptors_by_camera:
+                raise KeyError(
+                    f"Loop feature cache does not contain descriptors for camera '{self.loop_camera}'. "
+                    f"Available cameras: {sorted(descriptors_by_camera.keys())}"
+                )
+            camera_cache = descriptors_by_camera[self.loop_camera]
+            if isinstance(camera_cache, dict):
+                descriptor_tensor = camera_cache["features"]
+                loop_index_to_global = camera_cache["global_indices"]
+            else:
+                # Backward compatibility for older cache files.
+                descriptor_tensor = camera_cache
+                loop_index_to_global_by_camera = cache["loop_index_to_global"]
+                if not isinstance(loop_index_to_global_by_camera, dict):
+                    loop_index_to_global_by_camera = {self.loop_camera: loop_index_to_global_by_camera}
+                if self.loop_camera not in loop_index_to_global_by_camera:
+                    raise KeyError(
+                        f"Loop feature cache does not contain index mapping for camera '{self.loop_camera}'. "
+                        f"Available cameras: {sorted(loop_index_to_global_by_camera.keys())}"
+                    )
+                loop_index_to_global = loop_index_to_global_by_camera[self.loop_camera]
+            image_path_labels = [
+                Path(f"{self.loop_camera}_{idx:06d}")
+                for idx in range(len(loop_index_to_global))
+            ]
+
+        loop_info_save_path = os.path.join(self.output_dir, "loop_closures.txt")
+        os.makedirs(os.path.dirname(loop_info_save_path), exist_ok=True)
+        self.loop_detector = LoopDetector(
+            image_dir=self.output_dir,
+            output=loop_info_save_path,
+            config=self.config
+        )
+        self.loop_detector.descriptors = descriptor_tensor.cpu()
+        self.loop_detector.image_paths = image_path_labels
+        self.loop_detector.find_loop_closures()
+        self.loop_detector.save_results()
+        loop_list = self.loop_detector.get_loop_list()
+        self.loop_list = [
+            (loop_index_to_global[i], loop_index_to_global[j])
+            for i, j in loop_list
+        ]
+        self.loop_index_to_global = loop_index_to_global
+        print(f"Loaded {len(self.loop_list)} loop pairs from cached features")
 
     def save_preopt_cache_metadata(self):
         loop_results = []
@@ -1246,130 +1500,107 @@ class VGGT_Long:
             "num_images": len(self.img_list),
         }
         metadata_path = self._preopt_metadata_path()
+        os.makedirs(os.path.dirname(metadata_path), exist_ok=True)
         with open(metadata_path, "w") as f:
             json.dump(metadata, f, indent=2)
-        print(f"Pre-opt cache metadata saved to {metadata_path}")
+        print(f"Optimization input metadata saved to {metadata_path}")
 
-    def load_preopt_cache_metadata(self):
+    def load_optimization_input_metadata(self):
         metadata_path = self._preopt_metadata_path()
         if not os.path.exists(metadata_path):
             raise FileNotFoundError(
-                f"Pre-opt cache metadata not found: {metadata_path}. "
-                "Run once with --stop_after_preopt first."
+                f"Optimization input metadata not found: {metadata_path}. "
+                "Run once with --build_features first."
             )
         with open(metadata_path, "r") as f:
             metadata = json.load(f)
 
         self.chunk_indices = [tuple(item) for item in metadata["chunk_indices"]]
-        self.loop_list = [tuple(item) for item in metadata.get("loop_list", [])]
-        self.preopt_loop_results = [
-            (item[0], tuple(item[1]), item[2], tuple(item[3]))
-            for item in metadata.get("loop_results", [])
-        ]
         self.loop_camera = metadata.get("loop_camera", self.loop_camera)
         self.traj_camera = metadata.get("traj_camera", self.traj_camera)
         self.chunk_size = int(metadata.get("chunk_size", self.chunk_size))
         self.overlap = int(metadata.get("overlap", self.overlap))
         self.chunk_alignment = int(metadata.get("chunk_alignment", self.chunk_alignment))
-        print(f"Loaded pre-opt cache metadata from {metadata_path}")
+        print(f"Loaded optimization input metadata from {metadata_path}")
 
-    def _loop_cache_path(self, item):
-        _, range_a, _, range_b = item
-        return os.path.join(
-            self.result_loop_dir,
-            f"loop_{range_a[0]}_{range_a[1]}_{range_b[0]}_{range_b[1]}.npy",
-        )
+    def build_chunk_indices(self):
+        if self.overlap >= self.chunk_size:
+            raise ValueError(f"[SETTING ERROR] Overlap ({self.overlap}) must be less than chunk size ({self.chunk_size})")
+        if len(self.img_list) <= self.chunk_size:
+            num_chunks = 1
+            self.chunk_indices = [(0, len(self.img_list))]
+        else:
+            step = self.chunk_size - self.overlap
+            num_chunks = (len(self.img_list) - self.overlap + step - 1) // step
+            self.chunk_indices = []
+            for i in range(num_chunks):
+                start_idx = i * step
+                end_idx = min(start_idx + self.chunk_size, len(self.img_list))
+                self.chunk_indices.append((start_idx, end_idx))
+        return num_chunks
 
-    def load_cached_preopt_results(self):
+    def collect_vggt_chunk_cache(self):
+        num_chunks = self.build_chunk_indices()
+        self.save_chunk_manifest()
+
+        for batch_start in range(0, len(self.chunk_indices), self.chunk_batch_size):
+            batch_indices = list(range(batch_start, min(batch_start + self.chunk_batch_size, len(self.chunk_indices))))
+            print(f'[Progress]: {batch_indices[0]}-{batch_indices[-1]}/{len(self.chunk_indices)-1}')
+            self.process_chunk_batch(batch_indices)
+            torch.cuda.empty_cache()
+
+        print(
+            f"Processing {len(self.img_list)} images in {num_chunks} chunks of size {self.chunk_size} with {self.overlap} overlap")
+
+    def load_vggt_chunk_cache(self):
         self.all_camera_poses = []
         self.all_camera_intrinsics = []
-        self.loop_predict_list = []
         self.sim3_list = []
         self.loop_sim3_list = []
+        self.loop_predict_list = []
 
         for chunk_idx, chunk_range in enumerate(self.chunk_indices):
             chunk_path = os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx}.npy")
             if not os.path.exists(chunk_path):
                 raise FileNotFoundError(
                     f"Missing cached VGGT chunk: {chunk_path}. "
-                    "Run once with --stop_after_preopt first."
+                    "Run once with --build_features first."
                 )
             chunk_data = np.load(chunk_path, allow_pickle=True).item()
+            self.verify_cache_file(
+                "vggt_chunks",
+                f"chunk_{chunk_idx}",
+                chunk_path,
+                chunk_data["world_points"],
+            )
             self.all_camera_poses.append((chunk_range, chunk_data["extrinsic"]))
             self.all_camera_intrinsics.append((chunk_range, chunk_data.get("intrinsic")))
 
+    def collect_loop_vggt_cache(self):
+        self.loop_predict_list = []
         if not self.loop_enable:
             return
 
-        loop_results = getattr(self, "preopt_loop_results", None)
-        if loop_results is None:
-            loop_results = process_loop_list(
-                self.chunk_indices,
-                self.loop_list,
-                half_window=int(self.config['Model']['loop_chunk_size'] / 2),
-            )
-            loop_results = remove_duplicates(loop_results)
+        print('Loop SIM(3) estimating...')
+        loop_results = process_loop_list(self.chunk_indices,
+                                         self.loop_list,
+                                         half_window = int(self.config['Model']['loop_chunk_size'] / 2))
+        loop_results = remove_duplicates(loop_results)
         print(loop_results)
+        # return e.g. (31, (1574, 1594), 2, (129, 149))
         for item in loop_results:
-            loop_path = self._loop_cache_path(item)
-            if not os.path.exists(loop_path):
-                raise FileNotFoundError(
-                    f"Missing cached loop VGGT result: {loop_path}. "
-                    "Run once with --stop_after_preopt first."
-                )
-            self.loop_predict_list.append((item, np.load(loop_path, allow_pickle=True).item()))
+            single_chunk_predictions = self.process_single_chunk(item[1], range_2=item[3], is_loop=True)
+
+            self.loop_predict_list.append((item, single_chunk_predictions))
+            print(item)
     
-    def process_long_sequence(self, preopt_only=False, optimize_only=False):
-        if optimize_only:
-            self.load_preopt_cache_metadata()
-            self.load_cached_preopt_results()
-        else:
-            if self.overlap >= self.chunk_size:
-                raise ValueError(f"[SETTING ERROR] Overlap ({self.overlap}) must be less than chunk size ({self.chunk_size})")
-            if len(self.img_list) <= self.chunk_size:
-                num_chunks = 1
-                self.chunk_indices = [(0, len(self.img_list))]
-            else:
-                step = self.chunk_size - self.overlap
-                num_chunks = (len(self.img_list) - self.overlap + step - 1) // step
-                self.chunk_indices = []
-                for i in range(num_chunks):
-                    start_idx = i * step
-                    end_idx = min(start_idx + self.chunk_size, len(self.img_list))
-                    self.chunk_indices.append((start_idx, end_idx))
-            self.save_chunk_manifest()
+    def collect_preopt_data_for_optimization(self):
+        self.collect_vggt_chunk_cache()
+        self.collect_loop_vggt_cache()
+        self.save_preopt_cache_metadata()
+        print("VGGT optimization inputs are ready; running Sim3/Rig-aware next.")
 
-            for batch_start in range(0, len(self.chunk_indices), self.chunk_batch_size):
-                batch_indices = list(range(batch_start, min(batch_start + self.chunk_batch_size, len(self.chunk_indices))))
-                print(f'[Progress]: {batch_indices[0]}-{batch_indices[-1]}/{len(self.chunk_indices)-1}')
-                self.process_chunk_batch(batch_indices)
-                torch.cuda.empty_cache()
-
-
-            if self.loop_enable:
-                print('Loop SIM(3) estimating...')
-                loop_results = process_loop_list(self.chunk_indices,
-                                                 self.loop_list,
-                                                 half_window = int(self.config['Model']['loop_chunk_size'] / 2))
-                loop_results = remove_duplicates(loop_results)
-                print(loop_results)
-                # return e.g. (31, (1574, 1594), 2, (129, 149))
-                for item in loop_results:
-                    single_chunk_predictions = self.process_single_chunk(item[1], range_2=item[3], is_loop=True)
-
-                    self.loop_predict_list.append((item, single_chunk_predictions))
-                    print(item)
-            print(
-                f"Processing {len(self.img_list)} images in {num_chunks} chunks of size {self.chunk_size} with {self.overlap} overlap")
-            self.save_preopt_cache_metadata()
-
-            if preopt_only:
-                print("Stopped after pre-opt cache generation. Re-run with --optimize_only to skip VGGT/DINO.")
-                return
-
-            del self.model # Save GPU Memory
-            torch.cuda.empty_cache()
-
+    def run_optimization_from_current_cache(self):
         # import pdb; pdb.set_trace()
         print("Aligning all the chunks...")
         for chunk_idx in range(len(self.chunk_indices)-1):
@@ -1614,6 +1845,7 @@ class VGGT_Long:
             plt.grid(True)
             plt.axis("equal")
             save_path = os.path.join(self.output_dir, 'sim3_opt_result.png')
+            os.makedirs(os.path.dirname(save_path), exist_ok=True)
             plt.savefig(save_path, dpi=300, bbox_inches='tight')
             plt.close()
 
@@ -1627,6 +1859,7 @@ class VGGT_Long:
 
         chunk_data_first = np.load(os.path.join(self.result_unaligned_dir, "chunk_0.npy"),
                                       allow_pickle=True).item()
+        os.makedirs(self.result_aligned_dir, exist_ok=True)
         np.save(os.path.join(self.result_aligned_dir, "chunk_0.npy"), chunk_data_first)
 
         for chunk_idx in range(len(self.chunk_indices) - 1):
@@ -1639,6 +1872,7 @@ class VGGT_Long:
             chunk_data['world_points'] = apply_sim3_direct(chunk_data['world_points'], s, R, t)
 
             aligned_path = os.path.join(self.result_aligned_dir, f"chunk_{chunk_idx + 1}.npy")
+            os.makedirs(os.path.dirname(aligned_path), exist_ok=True)
             np.save(aligned_path, chunk_data)
 
         all_poses, all_intrinsics, traj_camera = self.build_aligned_camera_poses()
@@ -1647,19 +1881,14 @@ class VGGT_Long:
         
         print('Done.')
 
-    def run_stop_after_preopt(self):
+    def run_build_features(self):
         print(f"Loading images from {self.img_dir}...")
         self.load_image_list()
-
-        if self.loop_enable:
-            self.get_loop_pairs()
-
-            if self.useDBoW:
-                self.retrieval.close()  # Save CPU Memory
-                gc.collect()
-            else:
-                del self.loop_detector  # Save GPU Memory
+        self.build_loop_feature_cache()
+        if hasattr(self, "loop_detector"):
+            del self.loop_detector
         torch.cuda.empty_cache()
+
         print('Loading model...')
         self.model.load()
 
@@ -1668,12 +1897,37 @@ class VGGT_Long:
             k, p2_matrix = extract_p2_k_matrix(calib_path)
             self.model.k = k
 
-        self.process_long_sequence(preopt_only=True)
+        self.collect_vggt_chunk_cache()
+        self.save_preopt_cache_metadata()
 
-    def run_optimize_only(self):
+        del self.model # Save GPU Memory
+        torch.cuda.empty_cache()
+
+    def run_optimize(self):
         print(f"Loading images from {self.img_dir}...")
         self.load_image_list()
-        self.process_long_sequence(optimize_only=True)
+        self.load_optimization_input_metadata()
+        self.load_vggt_chunk_cache()
+        if self.loop_enable:
+            self.detect_loop_pairs_from_feature_cache()
+            del self.loop_detector  # Save CPU/GPU Memory
+
+            torch.cuda.empty_cache()
+            print('Loading model for loop chunks...')
+            self.model.load()
+
+            if self.config['Model']['calib']:
+                calib_path = Path(self.img_dir).parent / 'calib.txt'
+                k, p2_matrix = extract_p2_k_matrix(calib_path)
+                self.model.k = k
+
+            self.collect_loop_vggt_cache()
+            self.save_preopt_cache_metadata()
+
+            del self.model # Save GPU Memory
+            torch.cuda.empty_cache()
+
+        self.run_optimization_from_current_cache()
 
     def run_full(self):
         print(f"Loading images from {self.img_dir}...")
@@ -1696,13 +1950,18 @@ class VGGT_Long:
             k, p2_matrix = extract_p2_k_matrix(calib_path)
             self.model.k = k
 
-        self.process_long_sequence()
+        self.collect_preopt_data_for_optimization()
 
-    def run(self, stop_after_preopt=False, optimize_only=False):
-        if optimize_only:
-            self.run_optimize_only()
-        elif stop_after_preopt:
-            self.run_stop_after_preopt()
+        del self.model # Save GPU Memory
+        torch.cuda.empty_cache()
+
+        self.run_optimization_from_current_cache()
+
+    def run(self, build_features=False, optimize=False):
+        if optimize:
+            self.run_optimize()
+        elif build_features:
+            self.run_build_features()
         else:
             self.run_full()
 
@@ -1776,6 +2035,7 @@ class VGGT_Long:
         print("Saving all camera poses to txt file...")
 
         all_poses_path = os.path.join(self.output_dir, 'camera_poses_all_views.txt')
+        os.makedirs(os.path.dirname(all_poses_path), exist_ok=True)
         with open(all_poses_path, 'w') as f:
             for pose in all_poses:
                 flat_pose = pose.flatten()
@@ -1928,11 +2188,13 @@ if __name__ == '__main__':
                         help='Directory where this run will be written. Defaults to exps/<image_dir>/<time>.')
     parser.add_argument('--disable_sky_mask', action='store_true',
                         help='Disable non-sky masking. By default, sky mask is applied like TALO.')
-    parser.add_argument('--stop_after_preopt', action='store_true',
-                        help='Stop after loop detection and VGGT chunk/loop cache generation.')
-    parser.add_argument('--optimize_only', action='store_true',
-                        help='Skip loop detection/VGGT and run Sim3/Rig-aware from cached pre-opt results in save_dir.')
+    parser.add_argument('--build_features', action='store_true',
+                        help='Extract and cache DINO/SALAD loop-camera descriptors only.')
+    parser.add_argument('--optimize', action='store_true',
+                        help='Load cached loop features, detect loops, then run VGGT, Sim3, and Rig-aware.')
     args = parser.parse_args()
+    if args.build_features and args.optimize:
+        parser.error("--build_features and --optimize are mutually exclusive.")
 
     config = load_config(args.config)
     model_config = config.get('Model', {})
@@ -1959,7 +2221,7 @@ if __name__ == '__main__':
     if config['Model']['align_method'] == 'numba':
         warmup_numba()
 
-    if args.stop_after_preopt:
+    if args.build_features:
         vggt_long = VGGT_Long(
             image_dir,
             save_dir,
@@ -1969,14 +2231,14 @@ if __name__ == '__main__':
             traj_camera=traj_camera,
             use_sky_mask=not disable_sky_mask,
         )
-        vggt_long.run_stop_after_preopt()
+        vggt_long.run_build_features()
         del vggt_long
         torch.cuda.empty_cache()
         gc.collect()
-        print("Pre-opt cache is ready. Run again with --optimize_only and the same --save_dir.")
+        print("Feature/chunk cache is ready. Run again with --optimize and the same --save_dir.")
         sys.exit()
 
-    if args.optimize_only:
+    if args.optimize:
         vggt_long = VGGT_Long(
             image_dir,
             save_dir,
@@ -1986,7 +2248,7 @@ if __name__ == '__main__':
             traj_camera=traj_camera,
             use_sky_mask=not disable_sky_mask,
         )
-        vggt_long.run_optimize_only()
+        vggt_long.run_optimize()
         del vggt_long
         torch.cuda.empty_cache()
         gc.collect()
@@ -2006,8 +2268,10 @@ if __name__ == '__main__':
         torch.cuda.empty_cache()
         gc.collect()
 
-    all_ply_path = os.path.join(save_dir, f'pcd/combined_pcd.ply')
-    input_dir = os.path.join(save_dir, f'pcd')
+    optimize_config = config.get('Offline', {}).get('optimize', {})
+    pcd_dir = optimize_config.get('pcd_dir', 'optimize/pcd')
+    all_ply_path = os.path.join(save_dir, pcd_dir, 'combined_pcd.ply')
+    input_dir = os.path.join(save_dir, pcd_dir)
     print("Saving all the point clouds")
     merge_ply_files(input_dir, all_ply_path)
     print('All done.')

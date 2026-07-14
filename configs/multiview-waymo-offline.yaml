@@ -1,0 +1,75 @@
+inherit_from: "configs/base_config.yaml"
+
+Model:
+  n_camera: 5
+  camera_order: "FRONT,FRONT_LEFT,FRONT_RIGHT,SIDE_LEFT,SIDE_RIGHT"
+  loop_camera: "FRONT"
+  traj_camera: "FRONT"
+  # For multiview-vggt-long.py, these are measured in synchronized timestamps.
+  # The script multiplies by the number of selected cameras.
+  chunk_timesteps: 12
+  overlap_timesteps: 6
+  chunk_alignment_timesteps: 4
+  chunk_batch_size: 2
+  pad_to_largest_canvas: True
+  # Loop detection uses only --loop_camera in multiview-vggt-long.py.
+  loop_chunk_size: 20
+  loop_enable: True
+  useDBoW: False
+  disable_sky_mask: False
+  sim3_constraint:
+    point_cloud:
+      weight: 0.5
+    camera_pose:
+      weight: 0.5
+      cameras: "FRONT"
+      use_rotation_anchors: true
+      translation_anchor_weight: 1.0
+      rotation_anchor_weight: 0.35
+      rotation_anchor_scale: 0.35
+      min_rotation_anchor_length: 0.05
+  rig_aware:
+    enable: true
+    reference_camera: "FRONT"
+    max_iterations: 360
+    learning_rate: 0.02
+    point_edges_per_pair: 20000
+    reproj_points_per_frame: 256
+    lambda_rig_position: 1.0
+    lambda_rig_rotation: 1.0
+    lambda_point: 1.0
+    lambda_reproj: 0.0
+  delete_temp_files: True
+  image_resolution: [1920,1280]
+
+# Offline runner split:
+#   --build_features:
+#     - extracts DINO/SALAD descriptors for Model.loop_camera
+#     - runs VGGT on regular chunks
+#     - writes only cache needed by --optimize
+#   --optimize:
+#     - loads cached descriptors and VGGT chunks
+#     - detects loop pairs from descriptors
+#     - runs VGGT only for loop chunks
+#     - runs Sim3 and rig-aware optimization
+Offline:
+  build_features:
+    loop_feature_dir: "build_features/loop_features"
+    vggt_dir: "build_features/vggt"
+    save_unaligned_pcd: false
+    # Loop feature extraction is batched by Loop.SALAD.batch_size below.
+    # Features are saved per image as loop_features/<camera>/<image_stem>.pt.
+
+  optimize:
+    output_dir: "optimize"
+    loop_chunk_dir: "optimize/loop_chunks"
+    aligned_chunk_dir: "optimize/aligned_chunks"
+    pcd_dir: "optimize/pcd"
+    use_cached_loop_features: true
+    use_cached_vggt_chunks: true
+
+Loop:
+  SALAD:
+    # Number of loop-camera images passed through DINO/SALAD per forward batch.
+    # Increase if GPU memory allows; decrease if feature extraction OOMs.
+    batch_size: 32
