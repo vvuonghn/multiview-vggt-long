@@ -13,7 +13,7 @@ Model:
   chunk_batch_size: 2
   pad_to_largest_canvas: True
   # Loop detection uses only --loop_camera in multiview-vggt-long.py.
-  loop_chunk_size: 20
+  loop_chunk_timesteps: 12
   loop_enable: True
   useDBoW: False
   disable_sky_mask: False

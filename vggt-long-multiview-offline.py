@@ -15,6 +15,7 @@ import gc
 import sys
 import json
 import hashlib
+import re
 
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -54,6 +55,13 @@ from pathlib import Path
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".JPG", ".JPEG", ".PNG")
 DEFAULT_CAMERA_ORDER = ("FRONT", "FRONT_LEFT", "FRONT_RIGHT", "SIDE_LEFT", "SIDE_RIGHT")
+COMPACT_JSON_LIST_KEYS = (
+    "chunk_indices",
+    "chunk_indices_image",
+    "loop_list",
+    "loop_image_score",
+    "loop_results",
+)
 
 
 class ParallelVGGTAdapter(VGGTAdapter):
@@ -437,6 +445,7 @@ class VGGT_Long:
         self.chunk_indices = None # [(begin_idx, end_idx), ...]
 
         self.loop_list = [] # e.g. [(1584, 139), ...]
+        self.loop_image_score = []
         self.loop_results = []
         self.loop_chunk_files = []
         self.cache_file_records = {
@@ -454,6 +463,7 @@ class VGGT_Long:
         self.loop_predict_list = []
 
         self.loop_enable = self.config['Model']['loop_enable']
+        self.loop_chunk_size = int(self.config['Model'].get('loop_chunk_size', 20))
 
         if self.loop_enable:
             if self.useDBoW:
@@ -474,6 +484,7 @@ class VGGT_Long:
         chunk_timesteps = model_config.get("chunk_timesteps")
         overlap_timesteps = model_config.get("overlap_timesteps")
         chunk_alignment_timesteps = model_config.get("chunk_alignment_timesteps")
+        loop_chunk_timesteps = model_config.get("loop_chunk_timesteps")
 
         if chunk_timesteps is not None:
             self.chunk_size = int(chunk_timesteps) * num_cameras
@@ -483,11 +494,20 @@ class VGGT_Long:
             self.chunk_alignment = int(chunk_alignment_timesteps) * num_cameras
         else:
             self.chunk_alignment = int(model_config.get("chunk_alignment", self.overlap))
+        if loop_chunk_timesteps is not None:
+            self.loop_chunk_size = int(loop_chunk_timesteps) * num_cameras
+        else:
+            self.loop_chunk_size = int(model_config.get("loop_chunk_size", self.loop_chunk_size))
 
         if self.overlap % num_cameras != 0:
             print(
                 f"[MULTIVIEW WARNING] overlap={self.overlap} is not divisible by "
                 f"{num_cameras} cameras; chunk overlap may split a timestep."
+            )
+        if self.loop_chunk_size % num_cameras != 0:
+            print(
+                f"[MULTIVIEW WARNING] loop_chunk_size={self.loop_chunk_size} is not divisible by "
+                f"{num_cameras} cameras; loop chunk may split a timestep."
             )
         if self.chunk_alignment % num_cameras != 0:
             print(
@@ -619,6 +639,8 @@ class VGGT_Long:
             f.write(f"chunk_size_timesteps: {self.chunk_size // len(self.active_camera_order)}\n")
             f.write(f"overlap_timesteps: {self.overlap // len(self.active_camera_order)}\n")
             f.write(f"chunk_alignment_timesteps: {self.chunk_alignment // len(self.active_camera_order)}\n\n")
+            f.write(f"loop_chunk_size_images: {self.loop_chunk_size}\n")
+            f.write(f"loop_chunk_timesteps: {self.loop_chunk_size // len(self.active_camera_order)}\n\n")
             for chunk_idx, (start_idx, end_idx) in enumerate(self.chunk_indices):
                 timestep_start, timestep_end = self._image_range_to_timestep_range((start_idx, end_idx))
                 f.write(f"chunk {chunk_idx}: timestep_idx=[{timestep_start},{timestep_end})\n")
@@ -634,7 +656,7 @@ class VGGT_Long:
                     timestep_a = self._image_range_to_timestep_range(range_a)
                     timestep_b = self._image_range_to_timestep_range(range_b)
                     f.write(
-                        f"loop {loop_idx}: file=loop_chunks/{filename} "
+                        f"loop {loop_idx}: file=vggt/loop_chunks/{filename} "
                         f"chunk_a={chunk_idx_a} timestep_a=[{timestep_a[0]},{timestep_a[1]}) "
                         f"chunk_b={chunk_idx_b} timestep_b=[{timestep_b[0]},{timestep_b[1]})\n"
                     )
@@ -1407,23 +1429,28 @@ class VGGT_Long:
         else:
             loop_image_dir = self.img_dir
 
-        loop_info_save_path = os.path.join(self.build_features_dir, "loop_closures.txt")
-        os.makedirs(os.path.dirname(loop_info_save_path), exist_ok=True)
         self.loop_detector = LoopDetector(
             image_dir=loop_image_dir,
-            output=loop_info_save_path,
+            output=os.devnull,
             config=self.config
         )
         self.loop_detector.load_model()
         self.loop_detector.get_image_paths()
         descriptors = self.loop_detector.extract_descriptors()
         self.loop_detector.descriptors = descriptors.cpu()
-        self.loop_detector.find_loop_closures()
-        self.loop_detector.save_results()
+        loop_closures = self.loop_detector.find_loop_closures()
         loop_list = self.loop_detector.get_loop_list()
         self.loop_list = [
             (loop_index_to_global[i], loop_index_to_global[j])
             for i, j in loop_list
+        ]
+        self.loop_image_score = [
+            [
+                os.path.relpath(loop_image_paths[i], self.img_dir),
+                os.path.relpath(loop_image_paths[j], self.img_dir),
+                float(score),
+            ]
+            for i, j, score in loop_closures
         ]
         self.loop_index_to_global = loop_index_to_global
         if self.loop_detection_dir and os.path.isdir(self.loop_detection_dir):
@@ -1531,6 +1558,17 @@ class VGGT_Long:
                 f.write(f"{i}, {j}\n")
         print(f"Cached loop pairs saved to {loop_info_save_path}")
 
+    def _metadata_json_text(self, metadata):
+        text = json.dumps(metadata, indent=2)
+        for key in COMPACT_JSON_LIST_KEYS:
+            value = metadata.get(key)
+            if not isinstance(value, list):
+                continue
+            compact_value = json.dumps(value, separators=(", ", ": "))
+            pattern = rf'("{re.escape(key)}": )\[[\s\S]*?\n  \]'
+            text = re.sub(pattern, rf'\1{compact_value}', text, count=1)
+        return text + "\n"
+
     def save_chunk_metadata(self):
         loop_results = list(getattr(self, "loop_results", []))
         if self.loop_enable:
@@ -1538,12 +1576,11 @@ class VGGT_Long:
                 loop_results = process_loop_list(
                     self.chunk_indices,
                     self.loop_list,
-                    half_window=int(self.config['Model']['loop_chunk_size'] / 2),
+                    half_window=int(self.loop_chunk_size / 2),
                 )
                 loop_results = remove_duplicates(loop_results)
             self.loop_results = loop_results
         metadata = {
-            "version": 3,
             "chunk_indices_unit": "timestep" if self.is_multiview else "image",
             "chunk_indices": [
                 list(self._image_range_to_timestep_range(item))
@@ -1551,6 +1588,7 @@ class VGGT_Long:
             ],
             "chunk_indices_image": [list(item) for item in self.chunk_indices],
             "loop_list": [list(item) for item in self.loop_list],
+            "loop_image_score": list(getattr(self, "loop_image_score", [])),
             "loop_results": [
                 [item[0], list(item[1]), item[2], list(item[3])]
                 for item in loop_results
@@ -1562,9 +1600,11 @@ class VGGT_Long:
             "chunk_size": self.chunk_size,
             "overlap": self.overlap,
             "chunk_alignment": self.chunk_alignment,
+            "loop_chunk_size": self.loop_chunk_size,
             "chunk_size_timesteps": self.chunk_size // len(self.active_camera_order) if self.is_multiview else self.chunk_size,
             "overlap_timesteps": self.overlap // len(self.active_camera_order) if self.is_multiview else self.overlap,
             "chunk_alignment_timesteps": self.chunk_alignment // len(self.active_camera_order) if self.is_multiview else self.chunk_alignment,
+            "loop_chunk_timesteps": self.loop_chunk_size // len(self.active_camera_order) if self.is_multiview else self.loop_chunk_size,
             "num_images": len(self.img_list),
             "vggt_chunks": self.cache_file_records.get("vggt_chunks", {}),
             "vggt_loop_chunks": self.cache_file_records.get("vggt_loop_chunks", {}),
@@ -1572,7 +1612,7 @@ class VGGT_Long:
         metadata_path = self._preopt_metadata_path()
         os.makedirs(os.path.dirname(metadata_path), exist_ok=True)
         with open(metadata_path, "w") as f:
-            json.dump(metadata, f, indent=2)
+            f.write(self._metadata_json_text(metadata))
         print(f"Chunk metadata saved to {metadata_path}")
 
     def load_optimization_input_metadata(self):
@@ -1604,6 +1644,7 @@ class VGGT_Long:
         else:
             self.chunk_indices = [tuple(item) for item in metadata["chunk_indices"]]
         self.loop_list = [tuple(item) for item in metadata.get("loop_list", [])]
+        self.loop_image_score = list(metadata.get("loop_image_score", []))
         self.loop_results = [
             (item[0], tuple(item[1]), item[2], tuple(item[3]))
             for item in metadata.get("loop_results", [])
@@ -1614,6 +1655,7 @@ class VGGT_Long:
         self.chunk_size = int(metadata.get("chunk_size", self.chunk_size))
         self.overlap = int(metadata.get("overlap", self.overlap))
         self.chunk_alignment = int(metadata.get("chunk_alignment", self.chunk_alignment))
+        self.loop_chunk_size = int(metadata.get("loop_chunk_size", self.loop_chunk_size))
         print(f"Loaded chunk metadata from {metadata_path}")
 
     def build_chunk_indices(self):
@@ -1682,7 +1724,7 @@ class VGGT_Long:
         print('Loop SIM(3) estimating...')
         loop_results = process_loop_list(self.chunk_indices,
                                          self.loop_list,
-                                         half_window = int(self.config['Model']['loop_chunk_size'] / 2))
+                                         half_window = int(self.loop_chunk_size / 2))
         loop_results = remove_duplicates(loop_results)
         self.loop_results = loop_results
         self.loop_chunk_files = []
@@ -1700,7 +1742,7 @@ class VGGT_Long:
             self.loop_predict_list.append((item, single_chunk_predictions))
             self.loop_chunk_files.append({
                 "loop_index": loop_idx,
-                "path": os.path.join("loop_chunks", filename),
+                "path": os.path.join("vggt", "loop_chunks", filename),
                 "chunk_a": item[0],
                 "range_a": list(item[1]),
                 "chunk_b": item[2],
@@ -1725,7 +1767,10 @@ class VGGT_Long:
 
         for loop_idx, (item, file_info) in enumerate(zip(self.loop_results, self.loop_chunk_files)):
             rel_path = file_info["path"] if isinstance(file_info, dict) else file_info
-            loop_path = os.path.join(self.vggt_cache_dir, rel_path)
+            if rel_path.startswith(f"vggt{os.sep}") or rel_path.startswith("vggt/"):
+                loop_path = os.path.join(self.build_features_dir, rel_path)
+            else:
+                loop_path = os.path.join(self.vggt_cache_dir, rel_path)
             if not os.path.exists(loop_path):
                 raise FileNotFoundError(
                     f"Missing cached loop VGGT chunk: {loop_path}. "
@@ -2063,7 +2108,6 @@ class VGGT_Long:
         self.load_vggt_chunk_cache()
         if self.loop_enable:
             self.load_loop_vggt_cache()
-            self.save_cached_loop_pairs_to_output()
 
         self.run_optimization_from_current_cache()
 
