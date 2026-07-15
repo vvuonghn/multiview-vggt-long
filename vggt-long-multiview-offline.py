@@ -61,6 +61,7 @@ COMPACT_JSON_LIST_KEYS = (
     "loop_list",
     "loop_image_score",
     "loop_results",
+    "shape",
 )
 
 
@@ -1562,11 +1563,18 @@ class VGGT_Long:
         text = json.dumps(metadata, indent=2)
         for key in COMPACT_JSON_LIST_KEYS:
             value = metadata.get(key)
-            if not isinstance(value, list):
+            if key == "shape":
+                pattern = r'("shape": )\[\s+([0-9,\s]+?)\s+\]'
+                text = re.sub(
+                    pattern,
+                    lambda match: match.group(1) + "[" + ", ".join(re.findall(r"\d+", match.group(2))) + "]",
+                    text,
+                )
                 continue
-            compact_value = json.dumps(value, separators=(", ", ": "))
-            pattern = rf'("{re.escape(key)}": )\[[\s\S]*?\n  \]'
-            text = re.sub(pattern, rf'\1{compact_value}', text, count=1)
+            if isinstance(value, list):
+                compact_value = json.dumps(value, separators=(", ", ": "))
+                pattern = rf'("{re.escape(key)}": )\[[\s\S]*?\n  \]'
+                text = re.sub(pattern, rf'\1{compact_value}', text, count=1)
         return text + "\n"
 
     def save_chunk_metadata(self):
