@@ -404,6 +404,7 @@ class VGGT_Long:
             build_features_config.get('vggt_dir', 'build_features/vggt'),
         )
         self.result_unaligned_dir = os.path.join(self.vggt_cache_dir, 'chunks')
+        self.loop_chunk_cache_dir = os.path.join(self.vggt_cache_dir, 'loop_chunks')
         self.pcd_unaligned_dir = os.path.join(self.vggt_cache_dir, 'pcd_unaligned')
         self.result_aligned_dir = os.path.join(
             save_dir,
@@ -436,6 +437,8 @@ class VGGT_Long:
         self.chunk_indices = None # [(begin_idx, end_idx), ...]
 
         self.loop_list = [] # e.g. [(1584, 139), ...]
+        self.loop_results = []
+        self.loop_chunk_files = []
 
         self.loop_optimizer = Sim3LoopOptimizer(self.config)
 
@@ -1054,7 +1057,7 @@ class VGGT_Long:
             else:
                 self.loop_list = loop_list
 
-    def process_single_chunk(self, range_1, chunk_idx=None, range_2=None, is_loop=False):
+    def process_single_chunk(self, range_1, chunk_idx=None, range_2=None, is_loop=False, loop_filename=None):
         chunk_label = (
             f"loop_{range_1[0]}_{range_1[1]}_{range_2[0]}_{range_2[1]}"
             if is_loop else f"chunk_{chunk_idx}"
@@ -1079,8 +1082,8 @@ class VGGT_Long:
         
         # Save predictions to disk instead of keeping in memory
         if is_loop:
-            save_dir = self.result_loop_dir
-            filename = f"loop_{range_1[0]}_{range_1[1]}_{range_2[0]}_{range_2[1]}.npy"
+            save_dir = self.loop_chunk_cache_dir
+            filename = loop_filename or f"loop_{range_1[0]}_{range_1[1]}_{range_2[0]}_{range_2[1]}.npy"
         else:
             if chunk_idx is None:
                 raise ValueError("chunk_idx must be provided when is_loop is False")
@@ -1108,6 +1111,13 @@ class VGGT_Long:
             self.record_cache_file(
                 "vggt_chunks",
                 f"chunk_{chunk_idx}",
+                save_path,
+                predictions["world_points"],
+            )
+        elif is_loop:
+            self.record_cache_file(
+                "vggt_loop_chunks",
+                Path(filename).stem,
                 save_path,
                 predictions["world_points"],
             )
@@ -1261,6 +1271,14 @@ class VGGT_Long:
     def _preopt_metadata_path(self):
         return os.path.join(self.vggt_cache_dir, "preopt_cache_metadata.json")
 
+    def _loop_chunk_filename(self, loop_idx, loop_result):
+        chunk_idx_a, range_a, chunk_idx_b, range_b = loop_result
+        return (
+            f"loop_{loop_idx:06d}_"
+            f"chunk_{chunk_idx_a}_{range_a[0]}_{range_a[1]}_"
+            f"chunk_{chunk_idx_b}_{range_b[0]}_{range_b[1]}.npy"
+        )
+
     def _loop_feature_cache_path(self):
         return os.path.join(self.build_features_dir, "loop_feature_cache.pt")
 
@@ -1283,7 +1301,7 @@ class VGGT_Long:
     def load_cache_integrity(self):
         path = self._cache_integrity_path()
         if not os.path.exists(path):
-            return {"version": 1, "loop_features": {}, "vggt_chunks": {}}
+            return {"version": 1, "loop_features": {}, "vggt_chunks": {}, "vggt_loop_chunks": {}}
         with open(path, "r") as f:
             return json.load(f)
 
@@ -1340,7 +1358,7 @@ class VGGT_Long:
         loop_image_paths, loop_index_to_global = self._get_loop_camera_paths()
         if self.is_multiview:
             print(
-                f"Building loop feature cache on camera '{self.loop_camera}' "
+                f"Detecting loops on camera '{self.loop_camera}' "
                 f"with {len(loop_image_paths)} images"
             )
             loop_image_dir = self._prepare_loop_detection_dir(loop_image_paths)
@@ -1357,33 +1375,19 @@ class VGGT_Long:
         self.loop_detector.load_model()
         self.loop_detector.get_image_paths()
         descriptors = self.loop_detector.extract_descriptors()
+        self.loop_detector.descriptors = descriptors.cpu()
+        self.loop_detector.find_loop_closures()
+        self.loop_detector.save_results()
+        loop_list = self.loop_detector.get_loop_list()
+        self.loop_list = [
+            (loop_index_to_global[i], loop_index_to_global[j])
+            for i, j in loop_list
+        ]
+        self.loop_index_to_global = loop_index_to_global
         if self.loop_detection_dir and os.path.isdir(self.loop_detection_dir):
             shutil.rmtree(self.loop_detection_dir)
             self.loop_detection_dir = None
-
-        feature_root = self._loop_feature_root()
-        camera_feature_dir = os.path.join(feature_root, self.loop_camera)
-        os.makedirs(camera_feature_dir, exist_ok=True)
-
-        used_names = set()
-        descriptors = descriptors.cpu()
-        for loop_idx, image_path in enumerate(loop_image_paths):
-            stem = Path(image_path).stem
-            filename = f"{stem}.pt"
-            if filename in used_names:
-                filename = f"{loop_idx:06d}_{stem}.pt"
-            used_names.add(filename)
-
-            descriptor = descriptors[loop_idx].contiguous()
-            feature_path = os.path.join(camera_feature_dir, filename)
-            torch.save(descriptor, feature_path)
-            self.record_cache_file(
-                "loop_features",
-                f"{self.loop_camera}/{stem}",
-                feature_path,
-                descriptor,
-            )
-        print(f"Loop feature cache saved under {feature_root}")
+        print(f"Detected {len(self.loop_list)} loop pairs during build_features")
 
     def detect_loop_pairs_from_feature_cache(self):
         if self.useDBoW:
@@ -1456,7 +1460,7 @@ class VGGT_Long:
                 for idx in range(len(loop_index_to_global))
             ]
 
-        loop_info_save_path = os.path.join(self.output_dir, "loop_closures.txt")
+        loop_info_save_path = os.path.join(self.build_features_dir, "loop_closures.txt")
         os.makedirs(os.path.dirname(loop_info_save_path), exist_ok=True)
         self.loop_detector = LoopDetector(
             image_dir=self.output_dir,
@@ -1475,15 +1479,27 @@ class VGGT_Long:
         self.loop_index_to_global = loop_index_to_global
         print(f"Loaded {len(self.loop_list)} loop pairs from cached features")
 
+    def save_cached_loop_pairs_to_output(self):
+        loop_info_save_path = os.path.join(self.output_dir, "loop_closures.txt")
+        os.makedirs(os.path.dirname(loop_info_save_path), exist_ok=True)
+        with open(loop_info_save_path, "w") as f:
+            f.write("# Cached Loop Detection Results (global_frame_i, global_frame_j)\n")
+            f.write("\n# Loop pairs:\n")
+            for i, j in self.loop_list:
+                f.write(f"{i}, {j}\n")
+        print(f"Cached loop pairs saved to {loop_info_save_path}")
+
     def save_preopt_cache_metadata(self):
-        loop_results = []
+        loop_results = list(getattr(self, "loop_results", []))
         if self.loop_enable:
-            loop_results = process_loop_list(
-                self.chunk_indices,
-                self.loop_list,
-                half_window=int(self.config['Model']['loop_chunk_size'] / 2),
-            )
-            loop_results = remove_duplicates(loop_results)
+            if not loop_results:
+                loop_results = process_loop_list(
+                    self.chunk_indices,
+                    self.loop_list,
+                    half_window=int(self.config['Model']['loop_chunk_size'] / 2),
+                )
+                loop_results = remove_duplicates(loop_results)
+            self.loop_results = loop_results
         metadata = {
             "chunk_indices": [list(item) for item in self.chunk_indices],
             "loop_list": [list(item) for item in self.loop_list],
@@ -1491,6 +1507,7 @@ class VGGT_Long:
                 [item[0], list(item[1]), item[2], list(item[3])]
                 for item in loop_results
             ],
+            "loop_chunk_files": list(getattr(self, "loop_chunk_files", [])),
             "loop_camera": self.loop_camera,
             "traj_camera": self.traj_camera,
             "active_camera_order": list(self.active_camera_order),
@@ -1516,6 +1533,12 @@ class VGGT_Long:
             metadata = json.load(f)
 
         self.chunk_indices = [tuple(item) for item in metadata["chunk_indices"]]
+        self.loop_list = [tuple(item) for item in metadata.get("loop_list", [])]
+        self.loop_results = [
+            (item[0], tuple(item[1]), item[2], tuple(item[3]))
+            for item in metadata.get("loop_results", [])
+        ]
+        self.loop_chunk_files = list(metadata.get("loop_chunk_files", []))
         self.loop_camera = metadata.get("loop_camera", self.loop_camera)
         self.traj_camera = metadata.get("traj_camera", self.traj_camera)
         self.chunk_size = int(metadata.get("chunk_size", self.chunk_size))
@@ -1580,19 +1603,74 @@ class VGGT_Long:
         self.loop_predict_list = []
         if not self.loop_enable:
             return
+        if not self.loop_list:
+            self.loop_results = []
+            self.loop_chunk_files = []
+            print("No loop pairs detected; skipping loop VGGT chunk cache.")
+            return
 
         print('Loop SIM(3) estimating...')
         loop_results = process_loop_list(self.chunk_indices,
                                          self.loop_list,
                                          half_window = int(self.config['Model']['loop_chunk_size'] / 2))
         loop_results = remove_duplicates(loop_results)
+        self.loop_results = loop_results
+        self.loop_chunk_files = []
         print(loop_results)
         # return e.g. (31, (1574, 1594), 2, (129, 149))
-        for item in loop_results:
-            single_chunk_predictions = self.process_single_chunk(item[1], range_2=item[3], is_loop=True)
+        for loop_idx, item in enumerate(loop_results):
+            filename = self._loop_chunk_filename(loop_idx, item)
+            single_chunk_predictions = self.process_single_chunk(
+                item[1],
+                range_2=item[3],
+                is_loop=True,
+                loop_filename=filename,
+            )
 
             self.loop_predict_list.append((item, single_chunk_predictions))
+            self.loop_chunk_files.append({
+                "loop_index": loop_idx,
+                "path": os.path.join("loop_chunks", filename),
+                "chunk_a": item[0],
+                "range_a": list(item[1]),
+                "chunk_b": item[2],
+                "range_b": list(item[3]),
+            })
             print(item)
+
+    def load_loop_vggt_cache(self):
+        self.loop_predict_list = []
+        if not self.loop_enable:
+            return
+
+        if len(self.loop_results) == 0:
+            print("No cached loop results; skipping loop chunk cache load.")
+            return
+
+        if len(self.loop_chunk_files) != len(self.loop_results):
+            raise FileNotFoundError(
+                "Cached loop metadata is incomplete: loop_results exist but loop_chunk_files do not match. "
+                "Run --build_features again to cache loop VGGT chunks."
+            )
+
+        for loop_idx, (item, file_info) in enumerate(zip(self.loop_results, self.loop_chunk_files)):
+            rel_path = file_info["path"] if isinstance(file_info, dict) else file_info
+            loop_path = os.path.join(self.vggt_cache_dir, rel_path)
+            if not os.path.exists(loop_path):
+                raise FileNotFoundError(
+                    f"Missing cached loop VGGT chunk: {loop_path}. "
+                    "Run --build_features again to cache loop VGGT chunks."
+                )
+            loop_data = np.load(loop_path, allow_pickle=True).item()
+            self.verify_cache_file(
+                "vggt_loop_chunks",
+                Path(loop_path).stem,
+                loop_path,
+                loop_data["world_points"],
+            )
+            self.loop_predict_list.append((item, loop_data))
+
+        print(f"Loaded {len(self.loop_predict_list)} cached loop VGGT chunks")
     
     def collect_preopt_data_for_optimization(self):
         self.collect_vggt_chunk_cache()
@@ -1884,7 +1962,9 @@ class VGGT_Long:
     def run_build_features(self):
         print(f"Loading images from {self.img_dir}...")
         self.load_image_list()
-        self.build_loop_feature_cache()
+        self.build_chunk_indices()
+        if self.loop_enable:
+            self.build_loop_feature_cache()
         if hasattr(self, "loop_detector"):
             del self.loop_detector
         torch.cuda.empty_cache()
@@ -1898,6 +1978,7 @@ class VGGT_Long:
             self.model.k = k
 
         self.collect_vggt_chunk_cache()
+        self.collect_loop_vggt_cache()
         self.save_preopt_cache_metadata()
 
         del self.model # Save GPU Memory
@@ -1909,23 +1990,8 @@ class VGGT_Long:
         self.load_optimization_input_metadata()
         self.load_vggt_chunk_cache()
         if self.loop_enable:
-            self.detect_loop_pairs_from_feature_cache()
-            del self.loop_detector  # Save CPU/GPU Memory
-
-            torch.cuda.empty_cache()
-            print('Loading model for loop chunks...')
-            self.model.load()
-
-            if self.config['Model']['calib']:
-                calib_path = Path(self.img_dir).parent / 'calib.txt'
-                k, p2_matrix = extract_p2_k_matrix(calib_path)
-                self.model.k = k
-
-            self.collect_loop_vggt_cache()
-            self.save_preopt_cache_metadata()
-
-            del self.model # Save GPU Memory
-            torch.cuda.empty_cache()
+            self.load_loop_vggt_cache()
+            self.save_cached_loop_pairs_to_output()
 
         self.run_optimization_from_current_cache()
 
@@ -2189,9 +2255,9 @@ if __name__ == '__main__':
     parser.add_argument('--disable_sky_mask', action='store_true',
                         help='Disable non-sky masking. By default, sky mask is applied like TALO.')
     parser.add_argument('--build_features', action='store_true',
-                        help='Extract and cache DINO/SALAD loop-camera descriptors only.')
+                        help='Cache loop detection outputs plus regular and loop VGGT chunks for offline optimization.')
     parser.add_argument('--optimize', action='store_true',
-                        help='Load cached loop features, detect loops, then run VGGT, Sim3, and Rig-aware.')
+                        help='Load cached build_features outputs and run Sim3/Rig-aware without DINO or VGGT inference.')
     args = parser.parse_args()
     if args.build_features and args.optimize:
         parser.error("--build_features and --optimize are mutually exclusive.")

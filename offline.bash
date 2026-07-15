@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export CUDA_VISIBLE_DEVICES=0
+export CUDA_VISIBLE_DEVICES=1
 
 dataset="waymo"
 data_root="data/${dataset}"
 output_root="exps/waymo-multiview"
 run_time="$(date '+%Y-%m-%d-%H-%M-%S')"
-run_root="${output_root}/${run_time}"
+# run_root="${output_root}/${run_time}"
+run_root="${output_root}/offline-opt"
 config_path="configs/multiview-waymo-offline.yaml"
 
 format_duration() {
@@ -34,12 +35,12 @@ log_duration() {
 
 scene_ls=(
     183829460855609442
-    3156155872654629090
-    3461811179177118163
-    4058410353286511411
-    5200186706748209867
-    6104545334635651714
-    16345319168590318167
+    # 3156155872654629090
+    # 3461811179177118163
+    # 4058410353286511411
+    # 5200186706748209867
+    # 6104545334635651714
+    # 16345319168590318167
 )
 
 model_ls=(
@@ -65,13 +66,13 @@ for scene in "${scene_ls[@]}"; do
             # Step 1a: cache DINO/SALAD descriptors and regular VGGT chunk outputs.
             # Comment this command after build_features/loop_features/FRONT/<image_stem>.pt
             # and build_features/vggt/chunks/chunk_*.npy exist.
-            step_start="$(date +%s)"
-            python vggt-long-multiview-offline.py \
-                --image_dir "${image_dir}" \
-                --config "${config_path}" \
-                --save_dir "${scene_run_dir}" \
-                --build_features
-            log_duration "build_features" "${step_start}" "${timing_log}"
+            # step_start="$(date +%s)"
+            # python vggt-long-multiview-offline.py \
+            #     --image_dir "${image_dir}" \
+            #     --config "${config_path}" \
+            #     --save_dir "${scene_run_dir}" \
+            #     --build_features
+            # log_duration "build_features" "${step_start}" "${timing_log}"
 
             # Step 1b: load cached descriptors/chunks, detect loops, run loop VGGT chunks, Sim3, Rig-aware, and write final outputs.
             # Comment this command while generating only the feature/chunk cache.
