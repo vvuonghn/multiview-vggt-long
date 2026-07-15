@@ -439,6 +439,11 @@ class VGGT_Long:
         self.loop_list = [] # e.g. [(1584, 139), ...]
         self.loop_results = []
         self.loop_chunk_files = []
+        self.cache_file_records = {
+            "loop_features": {},
+            "vggt_chunks": {},
+            "vggt_loop_chunks": {},
+        }
 
         self.loop_optimizer = Sim3LoopOptimizer(self.config)
 
@@ -611,35 +616,62 @@ class VGGT_Long:
             f.write(f"overlap_images: {self.overlap}\n")
             f.write(f"chunk_alignment_images: {self.chunk_alignment}\n")
             f.write(f"num_cameras: {len(self.active_camera_order)}\n\n")
+            f.write(f"chunk_size_timesteps: {self.chunk_size // len(self.active_camera_order)}\n")
+            f.write(f"overlap_timesteps: {self.overlap // len(self.active_camera_order)}\n")
+            f.write(f"chunk_alignment_timesteps: {self.chunk_alignment // len(self.active_camera_order)}\n\n")
             for chunk_idx, (start_idx, end_idx) in enumerate(self.chunk_indices):
-                first_meta = self.img_meta[start_idx]
-                last_meta = self.img_meta[end_idx - 1]
-                f.write(
-                    f"chunk {chunk_idx}: image_idx=[{start_idx},{end_idx}) "
-                    f"time_idx=[{first_meta['time_idx']},{last_meta['time_idx']}] "
-                    f"stem=[{first_meta['stem']},{last_meta['stem']}]\n"
-                )
-                f.write(
-                    f"  first: {first_meta['time_idx']} {first_meta['camera']} {first_meta['stem']}\n"
-                )
-                f.write(
-                    f"  last:  {last_meta['time_idx']} {last_meta['camera']} {last_meta['stem']}\n"
-                )
-                if chunk_idx > 0:
-                    prev_start, prev_end = self.chunk_indices[chunk_idx - 1]
-                    prev_overlap = self.img_meta[prev_end - self.overlap:prev_end]
-                    curr_overlap = self.img_meta[start_idx:start_idx + self.overlap]
-                    overlap_ok = prev_overlap == curr_overlap
-                    first_overlap = curr_overlap[0]
-                    last_overlap = curr_overlap[-1]
+                timestep_start, timestep_end = self._image_range_to_timestep_range((start_idx, end_idx))
+                f.write(f"chunk {chunk_idx}: timestep_idx=[{timestep_start},{timestep_end})\n")
+                self._write_manifest_image_range(f, (start_idx, end_idx), indent="  ")
+                f.write("\n")
+
+            loop_results = list(getattr(self, "loop_results", []))
+            if loop_results:
+                f.write("loop_chunks:\n")
+                for loop_idx, item in enumerate(loop_results):
+                    chunk_idx_a, range_a, chunk_idx_b, range_b = item
+                    filename = self._loop_chunk_filename(loop_idx, item)
+                    timestep_a = self._image_range_to_timestep_range(range_a)
+                    timestep_b = self._image_range_to_timestep_range(range_b)
                     f.write(
-                        f"  overlap_with_prev: {overlap_ok} "
-                        f"time_idx=[{first_overlap['time_idx']},{last_overlap['time_idx']}] "
-                        f"stem=[{first_overlap['stem']},{last_overlap['stem']}]\n"
+                        f"loop {loop_idx}: file=loop_chunks/{filename} "
+                        f"chunk_a={chunk_idx_a} timestep_a=[{timestep_a[0]},{timestep_a[1]}) "
+                        f"chunk_b={chunk_idx_b} timestep_b=[{timestep_b[0]},{timestep_b[1]})\n"
                     )
+                    f.write("  range_a:\n")
+                    self._write_manifest_image_range(f, range_a, indent="    ")
+                    f.write("  range_b:\n")
+                    self._write_manifest_image_range(f, range_b, indent="    ")
                 f.write("\n")
         print(f"Chunk manifest saved to {manifest_path}")
-        self.save_multiview_frame_manifest()
+
+    def _write_manifest_image_range(self, file_obj, image_range, indent="  "):
+        num_cameras = len(self.active_camera_order)
+        start_idx, end_idx = image_range
+        for group_start in range(start_idx, end_idx, num_cameras):
+            group_meta = self.img_meta[group_start:group_start + num_cameras]
+            group_paths = self.img_list[group_start:group_start + num_cameras]
+            if not group_meta:
+                continue
+            image_names = [
+                f"{meta['camera']}/{Path(path).name}"
+                for path, meta in zip(group_paths, group_meta)
+            ]
+            file_obj.write(indent + ", ".join(image_names) + "\n")
+
+    def _image_range_to_timestep_range(self, image_range):
+        if not self.is_multiview:
+            return image_range
+        num_cameras = len(self.active_camera_order)
+        start_idx, end_idx = image_range
+        return start_idx // num_cameras, (end_idx + num_cameras - 1) // num_cameras
+
+    def _timestep_range_to_image_range(self, timestep_range):
+        if not self.is_multiview:
+            return tuple(timestep_range)
+        num_cameras = len(self.active_camera_order)
+        start_idx, end_idx = timestep_range
+        return start_idx * num_cameras, end_idx * num_cameras
 
     def _get_loop_camera_paths(self):
         if not self.is_multiview:
@@ -1269,6 +1301,9 @@ class VGGT_Long:
         )
 
     def _preopt_metadata_path(self):
+        return os.path.join(self.vggt_cache_dir, "chunk_metadata.json")
+
+    def _legacy_preopt_metadata_path(self):
         return os.path.join(self.vggt_cache_dir, "preopt_cache_metadata.json")
 
     def _loop_chunk_filename(self, loop_idx, loop_result):
@@ -1296,20 +1331,27 @@ class VGGT_Long:
         return digest.hexdigest()
 
     def _cache_integrity_path(self):
-        return os.path.join(self.build_features_dir, "cache_integrity.json")
+        return self._preopt_metadata_path()
 
     def load_cache_integrity(self):
-        path = self._cache_integrity_path()
-        if not os.path.exists(path):
-            return {"version": 1, "loop_features": {}, "vggt_chunks": {}, "vggt_loop_chunks": {}}
-        with open(path, "r") as f:
-            return json.load(f)
+        if any(self.cache_file_records.get(group) for group in self.cache_file_records):
+            return self.cache_file_records
+
+        path = self._preopt_metadata_path()
+        if os.path.exists(path):
+            with open(path, "r") as f:
+                metadata = json.load(f)
+            self.cache_file_records = {
+                "loop_features": metadata.get("loop_features", {}),
+                "vggt_chunks": metadata.get("vggt_chunks", {}),
+                "vggt_loop_chunks": metadata.get("vggt_loop_chunks", {}),
+            }
+            return self.cache_file_records
+
+        return self.cache_file_records
 
     def save_cache_integrity(self, integrity):
-        path = self._cache_integrity_path()
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as f:
-            json.dump(integrity, f, indent=2)
+        self.cache_file_records = integrity
 
     def record_cache_file(self, group, key, path, tensor_or_array=None):
         integrity = self.load_cache_integrity()
@@ -1489,7 +1531,7 @@ class VGGT_Long:
                 f.write(f"{i}, {j}\n")
         print(f"Cached loop pairs saved to {loop_info_save_path}")
 
-    def save_preopt_cache_metadata(self):
+    def save_chunk_metadata(self):
         loop_results = list(getattr(self, "loop_results", []))
         if self.loop_enable:
             if not loop_results:
@@ -1501,7 +1543,13 @@ class VGGT_Long:
                 loop_results = remove_duplicates(loop_results)
             self.loop_results = loop_results
         metadata = {
-            "chunk_indices": [list(item) for item in self.chunk_indices],
+            "version": 3,
+            "chunk_indices_unit": "timestep" if self.is_multiview else "image",
+            "chunk_indices": [
+                list(self._image_range_to_timestep_range(item))
+                for item in self.chunk_indices
+            ],
+            "chunk_indices_image": [list(item) for item in self.chunk_indices],
             "loop_list": [list(item) for item in self.loop_list],
             "loop_results": [
                 [item[0], list(item[1]), item[2], list(item[3])]
@@ -1514,25 +1562,47 @@ class VGGT_Long:
             "chunk_size": self.chunk_size,
             "overlap": self.overlap,
             "chunk_alignment": self.chunk_alignment,
+            "chunk_size_timesteps": self.chunk_size // len(self.active_camera_order) if self.is_multiview else self.chunk_size,
+            "overlap_timesteps": self.overlap // len(self.active_camera_order) if self.is_multiview else self.overlap,
+            "chunk_alignment_timesteps": self.chunk_alignment // len(self.active_camera_order) if self.is_multiview else self.chunk_alignment,
             "num_images": len(self.img_list),
+            "vggt_chunks": self.cache_file_records.get("vggt_chunks", {}),
+            "vggt_loop_chunks": self.cache_file_records.get("vggt_loop_chunks", {}),
         }
         metadata_path = self._preopt_metadata_path()
         os.makedirs(os.path.dirname(metadata_path), exist_ok=True)
         with open(metadata_path, "w") as f:
             json.dump(metadata, f, indent=2)
-        print(f"Optimization input metadata saved to {metadata_path}")
+        print(f"Chunk metadata saved to {metadata_path}")
 
     def load_optimization_input_metadata(self):
         metadata_path = self._preopt_metadata_path()
         if not os.path.exists(metadata_path):
-            raise FileNotFoundError(
-                f"Optimization input metadata not found: {metadata_path}. "
-                "Run once with --build_features first."
-            )
+            legacy_path = self._legacy_preopt_metadata_path()
+            if os.path.exists(legacy_path):
+                metadata_path = legacy_path
+            else:
+                raise FileNotFoundError(
+                    f"Chunk metadata not found: {metadata_path}. "
+                    "Run once with --build_features first."
+                )
         with open(metadata_path, "r") as f:
             metadata = json.load(f)
 
-        self.chunk_indices = [tuple(item) for item in metadata["chunk_indices"]]
+        self.cache_file_records = {
+            "loop_features": metadata.get("loop_features", {}),
+            "vggt_chunks": metadata.get("vggt_chunks", {}),
+            "vggt_loop_chunks": metadata.get("vggt_loop_chunks", {}),
+        }
+        self.active_camera_order = list(metadata.get("active_camera_order", self.active_camera_order))
+        chunk_indices_unit = metadata.get("chunk_indices_unit", "image")
+        if chunk_indices_unit == "timestep":
+            self.chunk_indices = [
+                self._timestep_range_to_image_range(tuple(item))
+                for item in metadata["chunk_indices"]
+            ]
+        else:
+            self.chunk_indices = [tuple(item) for item in metadata["chunk_indices"]]
         self.loop_list = [tuple(item) for item in metadata.get("loop_list", [])]
         self.loop_results = [
             (item[0], tuple(item[1]), item[2], tuple(item[3]))
@@ -1544,7 +1614,7 @@ class VGGT_Long:
         self.chunk_size = int(metadata.get("chunk_size", self.chunk_size))
         self.overlap = int(metadata.get("overlap", self.overlap))
         self.chunk_alignment = int(metadata.get("chunk_alignment", self.chunk_alignment))
-        print(f"Loaded optimization input metadata from {metadata_path}")
+        print(f"Loaded chunk metadata from {metadata_path}")
 
     def build_chunk_indices(self):
         if self.overlap >= self.chunk_size:
@@ -1675,7 +1745,8 @@ class VGGT_Long:
     def collect_preopt_data_for_optimization(self):
         self.collect_vggt_chunk_cache()
         self.collect_loop_vggt_cache()
-        self.save_preopt_cache_metadata()
+        self.save_chunk_manifest()
+        self.save_chunk_metadata()
         print("VGGT optimization inputs are ready; running Sim3/Rig-aware next.")
 
     def run_optimization_from_current_cache(self):
@@ -1979,7 +2050,8 @@ class VGGT_Long:
 
         self.collect_vggt_chunk_cache()
         self.collect_loop_vggt_cache()
-        self.save_preopt_cache_metadata()
+        self.save_chunk_manifest()
+        self.save_chunk_metadata()
 
         del self.model # Save GPU Memory
         torch.cuda.empty_cache()

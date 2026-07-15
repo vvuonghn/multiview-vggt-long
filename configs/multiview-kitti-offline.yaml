@@ -1,0 +1,59 @@
+inherit_from: "configs/base_config.yaml"
+
+Model:
+  n_camera: 2
+  camera_order: "image_2,image_3"
+  loop_camera: "image_2"
+  traj_camera: "image_2"
+
+  # KITTI stereo has two synchronized cameras per timestamp. These values are
+  # measured in timestamps and converted to flattened image counts by
+  # vggt-long-multiview-offline.py.
+  chunk_timesteps: 40
+  overlap_timesteps: 20
+  chunk_alignment_timesteps: 15
+  chunk_batch_size: 3
+
+  loop_chunk_size: 20
+  loop_enable: True
+  useDBoW: False
+  disable_sky_mask: False
+  sim3_constraint:
+    point_cloud:
+      weight: 0.7
+    camera_pose:
+      weight: 0.3
+      cameras: "image_2,image_3"
+      use_rotation_anchors: true
+      translation_anchor_weight: 1.0
+      rotation_anchor_weight: 0.35
+      rotation_anchor_scale: 0.35
+      min_rotation_anchor_length: 0.05
+  rig_aware:
+    enable: true
+    reference_camera: "image_2"
+    max_iterations: 300
+    learning_rate: 0.03
+    point_edges_per_pair: 20000
+    reproj_points_per_frame: 256
+    lambda_rig_position: 1.0
+    lambda_rig_rotation: 1.0
+    lambda_point: 1.0
+    lambda_reproj: 0.0
+  delete_temp_files: True
+
+Offline:
+  build_features:
+    vggt_dir: "build_features/vggt"
+    save_unaligned_pcd: false
+
+  optimize:
+    output_dir: "optimize"
+    aligned_chunk_dir: "optimize/aligned_chunks"
+    pcd_dir: "optimize/pcd"
+    use_cached_vggt_chunks: true
+
+Loop:
+  SALAD:
+    # Number of loop-camera images passed through DINO/SALAD per forward batch.
+    batch_size: 32

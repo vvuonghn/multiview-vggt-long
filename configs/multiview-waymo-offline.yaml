@@ -44,28 +44,22 @@ Model:
 
 # Offline runner split:
 #   --build_features:
-#     - extracts DINO/SALAD descriptors for Model.loop_camera
-#     - runs VGGT on regular chunks
-#     - writes only cache needed by --optimize
+#     - runs DINO/SALAD loop detection for Model.loop_camera
+#     - runs VGGT on regular chunks and loop chunks
+#     - writes chunk_metadata.json and chunk_manifest.txt under build_features/vggt
 #   --optimize:
-#     - loads cached descriptors and VGGT chunks
-#     - detects loop pairs from descriptors
-#     - runs VGGT only for loop chunks
+#     - loads cached VGGT chunks and loop chunk metadata
 #     - runs Sim3 and rig-aware optimization
 Offline:
   build_features:
-    loop_feature_dir: "build_features/loop_features"
     vggt_dir: "build_features/vggt"
     save_unaligned_pcd: false
-    # Loop feature extraction is batched by Loop.SALAD.batch_size below.
-    # Features are saved per image as loop_features/<camera>/<image_stem>.pt.
 
   optimize:
     output_dir: "optimize"
     loop_chunk_dir: "optimize/loop_chunks"
     aligned_chunk_dir: "optimize/aligned_chunks"
     pcd_dir: "optimize/pcd"
-    use_cached_loop_features: true
     use_cached_vggt_chunks: true
 
 Loop:

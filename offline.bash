@@ -63,8 +63,8 @@ for scene in "${scene_ls[@]}"; do
             timing_log="${scene_run_dir}/timings.log"
             : > "${timing_log}"
 
-            # Step 1a: cache DINO/SALAD descriptors and regular VGGT chunk outputs.
-            # Comment this command after build_features/loop_features/FRONT/<image_stem>.pt
+            # Step 1a: run DINO/SALAD loop detection and cache regular/loop VGGT chunks.
+            # Comment this command after build_features/vggt/chunk_metadata.json
             # and build_features/vggt/chunks/chunk_*.npy exist.
             step_start="$(date +%s)"
             python vggt-long-multiview-offline.py \
@@ -74,7 +74,7 @@ for scene in "${scene_ls[@]}"; do
                 --build_features
             log_duration "build_features" "${step_start}" "${timing_log}"
 
-            # # Step 1b: load cached descriptors/chunks, detect loops, run loop VGGT chunks, Sim3, Rig-aware, and write final outputs.
+            # # Step 1b: load cached build_features outputs, then run Sim3, Rig-aware, and write final outputs.
             # # Comment this command while generating only the feature/chunk cache.
             # step_start="$(date +%s)"
             # python vggt-long-multiview-offline.py \
