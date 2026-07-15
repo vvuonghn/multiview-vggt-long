@@ -14,7 +14,7 @@ Model:
   chunk_alignment_timesteps: 15
   chunk_batch_size: 3
 
-  loop_chunk_timesteps: 12
+  loop_chunk_timesteps: 40
   loop_enable: True
   useDBoW: False
   disable_sky_mask: False
