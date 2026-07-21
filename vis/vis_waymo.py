@@ -5,6 +5,8 @@ import argparse
 import multiprocessing as mp
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 from typing import Dict, List, Tuple
 
@@ -892,16 +894,57 @@ def init_worker() -> None:
     cv2.setNumThreads(1)
 
 
-def open_video_writer(out_path: Path, fps: float, size: Tuple[int, int]) -> cv2.VideoWriter:
+def open_video_writer(out_path: Path, fps: float, size: Tuple[int, int]) -> Tuple[cv2.VideoWriter, Path, str]:
     suffix = out_path.suffix.lower()
-    codec_candidates = ["avc1", "H264", "x264", "mp4v"] if suffix == ".mp4" else ["MJPG", "XVID"]
+    h264_codecs = ["avc1", "H264", "x264"]
+    codec_candidates = h264_codecs if suffix == ".mp4" else ["MJPG", "XVID"]
     for codec in codec_candidates:
         writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*codec), fps, size)
         if writer.isOpened():
             print(f"[vis_waymo] using video codec {codec}")
-            return writer
+            return writer, out_path, codec
+        writer.release()
+
+    if suffix == ".mp4":
+        temp_path = out_path.with_name(f"{out_path.stem}.tmp.mp4")
+        writer = cv2.VideoWriter(str(temp_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, size)
+        if writer.isOpened():
+            print("[vis_waymo] using temporary codec mp4v; transcoding final output to H.264")
+            return writer, temp_path, "mp4v"
         writer.release()
     raise RuntimeError(f"Could not open VideoWriter for {out_path}")
+
+
+def ensure_h264_video(temp_path: Path, out_path: Path, codec: str) -> None:
+    if temp_path == out_path and codec in {"avc1", "H264", "x264"}:
+        return
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise RuntimeError(
+            "OpenCV could not write H.264 directly and ffmpeg was not found for transcoding. "
+            f"Temporary video remains at {temp_path}."
+        )
+
+    transcode_path = out_path.with_name(f"{out_path.stem}.h264.tmp{out_path.suffix}")
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-i",
+        str(temp_path),
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(transcode_path),
+    ]
+    subprocess.run(cmd, check=True)
+    transcode_path.replace(out_path)
+    if temp_path != out_path and temp_path.exists():
+        temp_path.unlink()
+    print("[vis_waymo] transcoded final video to H.264")
 
 
 def main() -> None:
@@ -939,7 +982,7 @@ def main() -> None:
     pred_points, pred_colors = sample(pred_points, pred_colors, args.max_pred_points, args.seed + 1)
 
     K = load_intrinsic(gt_dir, args.pov_camera)
-    writer = open_video_writer(out_path, args.fps, (args.width, args.height))
+    writer, writer_path, writer_codec = open_video_writer(out_path, args.fps, (args.width, args.height))
 
     print(f"Frames: {frame_count}")
     print(f"GT points shown: {len(gt_points):,}")
@@ -995,6 +1038,7 @@ def main() -> None:
                 print(f"Rendered {frame_idx + 1}/{frame_count}", end="\r", flush=True)
 
     writer.release()
+    ensure_h264_video(writer_path, out_path, writer_codec)
     print(f"\nWrote video: {out_path}")
 
 
