@@ -12,7 +12,7 @@ Model:
   chunk_timesteps: 40
   overlap_timesteps: 20
   chunk_alignment_timesteps: 15
-  chunk_batch_size: 3
+  chunk_batch_size: 2
 
   loop_chunk_size: 20
   loop_enable: True
@@ -34,10 +34,16 @@ Model:
     reference_camera: "image_2"
     max_iterations: 300
     learning_rate: 0.03
+    optimize_extrinsic: true
+    optimize_intrinsic: false
     point_edges_per_pair: 20000
     reproj_points_per_frame: 256
-    lambda_rig_position: 1.0
-    lambda_rig_rotation: 1.0
+    lambda_rig_position: 0.5
+    lambda_rig_rotation: 0.5
+    lambda_front_position: 2.0
+    lambda_front_rotation: 2.0
+    lambda_relative_position: 1.0
+    lambda_relative_rotation: 1.0
     lambda_point: 1.0
     lambda_reproj: 0.0
   delete_temp_files: True

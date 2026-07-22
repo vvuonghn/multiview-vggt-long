@@ -132,6 +132,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eval_traj", action="store_true")
     parser.add_argument("--eval_pcd", action="store_true")
     parser.add_argument("--eval_traj_plot_path", default=None)
+    parser.add_argument("--eval_traj_ply_path", default=None)
+    parser.add_argument("--eval_traj_3d_plot_path", default=None)
+    parser.add_argument("--traj_camera_scale", type=float, default=None)
+    parser.add_argument("--traj_camera_stride", type=int, default=1)
     parser.add_argument("--max_error", type=float, default=10.0)
     parser.add_argument(
         "--camera_order",
@@ -180,12 +184,20 @@ def main() -> None:
     eval_traj_plot_path = args.eval_traj_plot_path
     if eval_traj_plot_path is None and args.eval_traj:
         eval_traj_plot_path = join(args.pred, "eval_traj.png")
+    eval_traj_ply_path = args.eval_traj_ply_path
+    if eval_traj_ply_path is None and args.eval_traj:
+        eval_traj_ply_path = join(args.pred, "eval_traj.ply")
+    eval_traj_3d_plot_path = args.eval_traj_3d_plot_path
 
     R_a, t_a, s, _, traj_metrics = align_pred_cam2world_to_gt(
         gt_cam2world_ref,
         pred_cam2world_ref,
         visualize=False,
         save_plot_path=eval_traj_plot_path if args.eval_traj else None,
+        save_ply_path=eval_traj_ply_path if args.eval_traj else None,
+        save_3d_plot_path=eval_traj_3d_plot_path if args.eval_traj else None,
+        camera_scale=args.traj_camera_scale,
+        camera_stride=args.traj_camera_stride,
     )
 
     metrics = {

@@ -2,6 +2,7 @@
 import argparse
 from collections import OrderedDict
 import json
+import math
 import re
 from pathlib import Path
 
@@ -21,7 +22,9 @@ RECON_METRICS = ["Acc.", "Com.", "Cha."]
 POSE_METRIC_KEYS = ["ATE_RMSE", "RTE_RMSE", "RRE_RMSE"]
 RECON_METRIC_KEYS = ["acc", "comp", "chamfer"]
 EXP_BASE_ROOT = Path(__file__).resolve().parent / "exps/waymo-multiview"
-DEFAULT_EXP_NAME = "2026-06-23-22-53-49"
+DEFAULT_EXP_NAME = "2026-07-22-21-39-05"
+METHOD_DIRS = ("sim3", "sim3+rig_aware")
+PLOT_FILENAME = "trajectory_vs_pcd_after_icp.png"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -29,27 +32,32 @@ def zero_scores(metrics):
     return {seq: tuple([0.0] * len(metrics)) for seq in SEQUENCES}
 
 
-def load_our_scores(exp_root, metric_group, metric_keys):
+def find_sequence_dir(exp_root, sequence):
+    """Return the sample directory matching a (possibly shortened) sequence ID."""
+    return next(
+        (
+            child
+            for child in sorted(exp_root.iterdir())
+            if child.is_dir() and child.name.startswith(sequence)
+        ),
+        None,
+    )
+
+
+def load_method_scores(exp_root, method_dir, metric_group, metric_keys):
     scores = {}
 
     if not exp_root.is_dir():
         return {seq: None for seq in SEQUENCES}
 
     for seq in SEQUENCES:
-        seq_dir = next(
-            (
-                child
-                for child in exp_root.iterdir()
-                if child.is_dir() and child.name.startswith(seq)
-            ),
-            None,
-        )
+        seq_dir = find_sequence_dir(exp_root, seq)
 
         if seq_dir is None:
             scores[seq] = None
             continue
 
-        metrics_path = seq_dir / "eval_metrics.json"
+        metrics_path = seq_dir / method_dir / "eval_metrics.json"
         if not metrics_path.is_file():
             scores[seq] = None
             continue
@@ -57,16 +65,29 @@ def load_our_scores(exp_root, metric_group, metric_keys):
         with metrics_path.open("r", encoding="utf-8") as handle:
             metrics_data = json.load(handle)
 
-        scores[seq] = tuple(metrics_data[metric_group][key] for key in metric_keys)
+        try:
+            scores[seq] = tuple(
+                float(metrics_data[metric_group][key]) for key in metric_keys
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"Invalid metrics in {metrics_path}: {error}") from error
 
     return scores
 
 
-def build_our_reports(exp_root):
-    return (
-        load_our_scores(exp_root, "trajectory", POSE_METRIC_KEYS),
-        load_our_scores(exp_root, "pcd_after_icp", RECON_METRIC_KEYS),
-    )
+def build_method_reports(exp_root):
+    pose_reports = OrderedDict()
+    recon_reports = OrderedDict()
+
+    for method_dir in METHOD_DIRS:
+        pose_reports[method_dir] = load_method_scores(
+            exp_root, method_dir, "trajectory", POSE_METRIC_KEYS
+        )
+        recon_reports[method_dir] = load_method_scores(
+            exp_root, method_dir, "pcd_after_icp", RECON_METRIC_KEYS
+        )
+
+    return pose_reports, recon_reports
 
 
 BASE_POSE_REPORT = OrderedDict([
@@ -118,9 +139,9 @@ BASE_POSE_REPORT = OrderedDict([
 ])
 
 
-def build_pose_report(our_pose_report):
+def build_pose_report(method_pose_reports):
     report = OrderedDict(BASE_POSE_REPORT)
-    report["OUR"] = our_pose_report
+    report.update(method_pose_reports)
     return report
 
 
@@ -173,9 +194,9 @@ BASE_RECON_REPORT = OrderedDict([
 ])
 
 
-def build_recon_report(our_recon_report):
+def build_recon_report(method_recon_reports):
     report = OrderedDict(BASE_RECON_REPORT)
-    report["OUR"] = our_recon_report
+    report.update(method_recon_reports)
     return report
 
 
@@ -361,12 +382,160 @@ def print_table(title, report, metrics, col_widths):
     print(separator())
 
 
+def load_plot_values(metrics_path):
+    with metrics_path.open("r", encoding="utf-8") as handle:
+        metrics_data = json.load(handle)
+
+    try:
+        trajectory = [float(metrics_data["trajectory"][key]) for key in POSE_METRIC_KEYS]
+        reconstruction = [
+            float(metrics_data["pcd_after_icp"][key]) for key in RECON_METRIC_KEYS
+        ]
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"Invalid metrics in {metrics_path}: {error}") from error
+
+    values = trajectory + reconstruction
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError(f"Metrics must be finite numbers: {metrics_path}")
+
+    return trajectory, reconstruction
+
+
+def plot_comparison_values(method_values, title, output_path):
+    """Render trajectory and reconstruction values as two grouped bar charts."""
+    # Import lazily so printing tables still works in environments without plotting.
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    colors = ("#4C78A8", "#F58518")
+    width = 0.36
+    x = np.arange(3)
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5.4), constrained_layout=True)
+
+    panels = (
+        ("Trajectory", POSE_METRIC_KEYS, 0),
+        ("3D Reconstruction", RECON_METRIC_KEYS, 1),
+    )
+    for axis, (panel_title, metric_names, value_index) in zip(axes, panels):
+        all_panel_values = []
+        for method_index, method in enumerate(METHOD_DIRS):
+            values = method_values[method][value_index]
+            all_panel_values.extend(values)
+            offset = (method_index - 0.5) * width
+            bars = axis.bar(
+                x + offset,
+                values,
+                width,
+                label=method,
+                color=colors[method_index],
+            )
+            for bar, value in zip(bars, values):
+                axis.annotate(
+                    f"{value:.4f}",
+                    (bar.get_x() + bar.get_width() / 2, bar.get_height()),
+                    xytext=(0, 4),
+                    textcoords="offset points",
+                    ha="center",
+                    va="bottom",
+                    fontsize=8,
+                    rotation=20,
+                )
+
+        max_value = max(all_panel_values, default=1.0)
+        axis.set_ylim(0, max_value * 1.22 if max_value > 0 else 1.0)
+        axis.set_title(panel_title, fontsize=13, fontweight="bold")
+        axis.set_xticks(x, metric_names)
+        axis.set_ylabel("Error (lower is better)")
+        axis.grid(axis="y", linestyle="--", alpha=0.35)
+        axis.legend()
+
+    fig.suptitle(title, fontsize=14)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+
+
+def plot_sample_comparison(sample_dir, output_name=PLOT_FILENAME):
+    """Create one PNG containing trajectory and reconstruction bar charts."""
+    metrics_paths = {
+        method: sample_dir / method / "eval_metrics.json" for method in METHOD_DIRS
+    }
+    missing = [method for method, path in metrics_paths.items() if not path.is_file()]
+    if missing:
+        return None, f"missing {', '.join(missing)}"
+
+    method_values = {
+        method: load_plot_values(path) for method, path in metrics_paths.items()
+    }
+    output_path = sample_dir / "compare" / output_name
+    plot_comparison_values(
+        method_values,
+        f"sim3 vs sim3+rig_aware — {sample_dir.name}",
+        output_path,
+    )
+    return output_path, None
+
+
+def generate_comparison_plots(exp_root, output_name=PLOT_FILENAME):
+    results = []
+    for sample_dir in sorted(child for child in exp_root.iterdir() if child.is_dir()):
+        # Ignore unrelated directories while still reporting partially evaluated samples.
+        if not any((sample_dir / method).is_dir() for method in METHOD_DIRS):
+            continue
+        results.append((sample_dir, *plot_sample_comparison(sample_dir, output_name)))
+    return results
+
+
+def plot_average_comparison(exp_root, output_name=PLOT_FILENAME):
+    """Average every metric over samples that contain results for both methods."""
+    sample_values = []
+    for sample_dir in sorted(child for child in exp_root.iterdir() if child.is_dir()):
+        metrics_paths = {
+            method: sample_dir / method / "eval_metrics.json" for method in METHOD_DIRS
+        }
+        if not all(path.is_file() for path in metrics_paths.values()):
+            continue
+        sample_values.append(
+            {
+                method: load_plot_values(path) for method, path in metrics_paths.items()
+            }
+        )
+
+    if not sample_values:
+        return None, "no sample contains metrics for both methods"
+
+    averages = {}
+    for method in METHOD_DIRS:
+        group_averages = []
+        for group_index in range(2):
+            group_averages.append([
+                sum(sample[method][group_index][metric_index] for sample in sample_values)
+                / len(sample_values)
+                for metric_index in range(3)
+            ])
+        averages[method] = tuple(group_averages)
+
+    output_path = exp_root / output_name
+    plot_comparison_values(
+        averages,
+        f"Average sim3 vs sim3+rig_aware — {len(sample_values)} datasets",
+        output_path,
+    )
+    return output_path, None
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Print Waymo report tables.")
     parser.add_argument(
         "--exp",
         default=DEFAULT_EXP_NAME,
-        help="Experiment directory name under exps/waymo-multiview/",
+        help=(
+            "Experiment path (for example exps/waymo-multiview/2026-07-22-21-39-05/) "
+            "or a directory name under exps/waymo-multiview/."
+        ),
     )
     parser.add_argument(
         "--exp_root",
@@ -374,18 +543,36 @@ def parse_args():
         default=None,
         help="Experiment root containing one subdirectory per Waymo sequence.",
     )
+    parser.add_argument(
+        "--no_plots",
+        action="store_true",
+        help="Only print the report tables; do not create comparison PNG files.",
+    )
+    parser.add_argument(
+        "--plot_filename",
+        default=PLOT_FILENAME,
+        help=f"Filename written inside each sample's compare/ directory (default: {PLOT_FILENAME}).",
+    )
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
-    exp_root = args.exp_root.expanduser().resolve() if args.exp_root else EXP_BASE_ROOT / args.exp
+    if args.exp_root:
+        exp_root = args.exp_root.expanduser().resolve()
+    else:
+        exp_arg = Path(args.exp).expanduser()
+        if exp_arg.is_absolute() or exp_arg.is_dir():
+            exp_root = exp_arg.resolve()
+        else:
+            exp_root = (EXP_BASE_ROOT / exp_arg).resolve()
+
     if not exp_root.is_dir():
         raise SystemExit(f"Experiment directory not found: {exp_root}")
 
-    our_pose_report, our_recon_report = build_our_reports(exp_root)
-    pose_report = build_pose_report(our_pose_report)
-    recon_report = build_recon_report(our_recon_report)
+    method_pose_reports, method_recon_reports = build_method_reports(exp_root)
+    pose_report = build_pose_report(method_pose_reports)
+    recon_report = build_recon_report(method_recon_reports)
     shared_col_widths = get_shared_col_widths(pose_report, recon_report)
     print(f"OUR exp root: {exp_root}")
 
@@ -402,6 +589,22 @@ def main():
         metrics=RECON_METRICS,
         col_widths=shared_col_widths,
     )
+
+    if not args.no_plots:
+        print("\nComparison plots:")
+        for sample_dir, output_path, reason in generate_comparison_plots(
+            exp_root, args.plot_filename
+        ):
+            if output_path is None:
+                print(f"  SKIP {sample_dir.name}: {reason}")
+            else:
+                print(f"  {output_path}")
+
+        average_path, reason = plot_average_comparison(exp_root, args.plot_filename)
+        if average_path is None:
+            print(f"  SKIP average: {reason}")
+        else:
+            print(f"  Average: {average_path}")
 
 
 if __name__ == "__main__":

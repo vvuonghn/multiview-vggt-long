@@ -14,14 +14,26 @@ class RigAwareJointModel(torch.nn.Module):
         dtype = torch.float64 if cfg.get("dtype") == "float64" else torch.float32
         self.dtype = dtype
 
-        self.chunk_log_scale = torch.nn.Parameter(torch.as_tensor(data.log_scale_init, dtype=dtype, device=device))
-        self.chunk_rotvec = torch.nn.Parameter(torch.as_tensor(data.chunk_rotvec_init, dtype=dtype, device=device))
-        self.chunk_translation = torch.nn.Parameter(torch.as_tensor(data.chunk_translation_init, dtype=dtype, device=device))
-        self.body_rotvec = torch.nn.Parameter(torch.as_tensor(data.body_rotvec_init, dtype=dtype, device=device))
-        self.body_center = torch.nn.Parameter(torch.as_tensor(data.body_center_init, dtype=dtype, device=device))
-        self.extrinsic_rotvec = torch.nn.Parameter(torch.as_tensor(data.extrinsic_rotvec_init, dtype=dtype, device=device))
+        self.chunk_log_scale = torch.nn.Parameter(
+            torch.as_tensor(data.log_scale_init, dtype=dtype, device=device).clone()
+        )
+        self.chunk_rotvec = torch.nn.Parameter(
+            torch.as_tensor(data.chunk_rotvec_init, dtype=dtype, device=device).clone()
+        )
+        self.chunk_translation = torch.nn.Parameter(
+            torch.as_tensor(data.chunk_translation_init, dtype=dtype, device=device).clone()
+        )
+        self.body_rotvec = torch.nn.Parameter(
+            torch.as_tensor(data.body_rotvec_init, dtype=dtype, device=device).clone()
+        )
+        self.body_center = torch.nn.Parameter(
+            torch.as_tensor(data.body_center_init, dtype=dtype, device=device).clone()
+        )
+        self.extrinsic_rotvec = torch.nn.Parameter(
+            torch.as_tensor(data.extrinsic_rotvec_init, dtype=dtype, device=device).clone()
+        )
         self.extrinsic_translation = torch.nn.Parameter(
-            torch.as_tensor(data.extrinsic_translation_init, dtype=dtype, device=device)
+            torch.as_tensor(data.extrinsic_translation_init, dtype=dtype, device=device).clone()
         )
 
         intrinsic = torch.as_tensor(data.intrinsic_init, dtype=dtype, device=device)
@@ -32,11 +44,24 @@ class RigAwareJointModel(torch.nn.Module):
         self.cx = torch.nn.Parameter(intrinsic[:, 0, 2].clone())
         self.cy = torch.nn.Parameter(intrinsic[:, 1, 2].clone())
         self.register_buffer("intrinsic_prior", torch.stack((torch.log(fx), torch.log(fy), intrinsic[:, 0, 2], intrinsic[:, 1, 2]), dim=-1))
-        self.register_buffer("chunk_log_scale_prior", torch.as_tensor(data.log_scale_init, dtype=dtype, device=device))
-        self.register_buffer("chunk_rotvec_prior", torch.as_tensor(data.chunk_rotvec_init, dtype=dtype, device=device))
-        self.register_buffer("chunk_translation_prior", torch.as_tensor(data.chunk_translation_init, dtype=dtype, device=device))
-        self.register_buffer("extrinsic_rotvec_prior", torch.as_tensor(data.extrinsic_rotvec_init, dtype=dtype, device=device))
-        self.register_buffer("extrinsic_translation_prior", torch.as_tensor(data.extrinsic_translation_init, dtype=dtype, device=device))
+        self.register_buffer(
+            "chunk_log_scale_prior", torch.as_tensor(data.log_scale_init, dtype=dtype, device=device).clone()
+        )
+        self.register_buffer(
+            "chunk_rotvec_prior", torch.as_tensor(data.chunk_rotvec_init, dtype=dtype, device=device).clone()
+        )
+        self.register_buffer(
+            "chunk_translation_prior",
+            torch.as_tensor(data.chunk_translation_init, dtype=dtype, device=device).clone(),
+        )
+        self.register_buffer(
+            "extrinsic_rotvec_prior",
+            torch.as_tensor(data.extrinsic_rotvec_init, dtype=dtype, device=device).clone(),
+        )
+        self.register_buffer(
+            "extrinsic_translation_prior",
+            torch.as_tensor(data.extrinsic_translation_init, dtype=dtype, device=device).clone(),
+        )
 
         self._register_data_tensors(data, dtype, device)
 
@@ -45,6 +70,8 @@ class RigAwareJointModel(torch.nn.Module):
             "obs_chunk",
             "obs_time",
             "obs_camera",
+            "rig_rel_chunk",
+            "rig_rel_camera",
             "point_chunk_a",
             "point_chunk_b",
             "reproj_chunk",
@@ -57,6 +84,10 @@ class RigAwareJointModel(torch.nn.Module):
         for name in (
             "obs_rotation",
             "obs_center",
+            "rig_rel_ref_rotation",
+            "rig_rel_ref_center",
+            "rig_rel_cam_rotation",
+            "rig_rel_cam_center",
             "point_a",
             "point_b",
             "point_weight",
@@ -127,6 +158,74 @@ class RigAwareJointModel(torch.nn.Module):
             "rig_rotation": self.robust_mean(rot_sq, float(self.cfg["sigma_rotation"])),
             "rig_position_rmse": torch.sqrt(pos_sq.mean().clamp_min(0.0)),
             "rig_rotation_rmse": torch.sqrt(rot_sq.mean().clamp_min(0.0)),
+        }
+
+    def front_anchor_loss(self):
+        mask = self.obs_camera == self.ref_camera_idx
+        if not torch.any(mask):
+            zero = torch.zeros((), dtype=self.dtype, device=self.device)
+            return {
+                "front_position": zero,
+                "front_rotation": zero,
+                "front_position_rmse": zero,
+                "front_rotation_rmse": zero,
+            }
+
+        log_scale, chunk_rotation, chunk_translation = self.sim3()
+        body_rotation, body_center, _, _ = self.rig()
+        chunk = self.obs_chunk[mask]
+        time = self.obs_time[mask]
+        cr = chunk_rotation[chunk]
+        pred_rotation = cr @ self.obs_rotation[mask]
+        pred_center = (
+            torch.exp(log_scale[chunk])[:, None]
+            * torch.einsum("nij,nj->ni", cr, self.obs_center[mask])
+            + chunk_translation[chunk]
+        )
+
+        pos_sq = torch.sum((pred_center - body_center[time]) ** 2, dim=-1)
+        rot_res = so3_log(body_rotation[time].transpose(-1, -2) @ pred_rotation)
+        rot_sq = torch.sum(rot_res ** 2, dim=-1)
+        return {
+            "front_position": self.robust_mean(pos_sq, float(self.cfg["sigma_front_position"])),
+            "front_rotation": self.robust_mean(rot_sq, float(self.cfg["sigma_front_rotation"])),
+            "front_position_rmse": torch.sqrt(pos_sq.mean().clamp_min(0.0)),
+            "front_rotation_rmse": torch.sqrt(rot_sq.mean().clamp_min(0.0)),
+        }
+
+    def relative_rig_loss(self):
+        if self.rig_rel_chunk.numel() == 0:
+            zero = torch.zeros((), dtype=self.dtype, device=self.device)
+            return {
+                "rig_relative_position": zero,
+                "rig_relative_rotation": zero,
+                "rig_relative_position_rmse": zero,
+                "rig_relative_rotation_rmse": zero,
+            }
+
+        log_scale, _, _ = self.sim3()
+        _, _, extrinsic_rotation, extrinsic_translation = self.rig()
+        observed_rotation = self.rig_rel_ref_rotation.transpose(-1, -2) @ self.rig_rel_cam_rotation
+        local_delta = self.rig_rel_cam_center - self.rig_rel_ref_center
+        observed_translation = (
+            torch.exp(log_scale[self.rig_rel_chunk])[:, None]
+            * torch.einsum("nij,nj->ni", self.rig_rel_ref_rotation.transpose(-1, -2), local_delta)
+        )
+        target_rotation = extrinsic_rotation[self.rig_rel_camera]
+        target_translation = extrinsic_translation[self.rig_rel_camera]
+
+        pos_sq = torch.sum((observed_translation - target_translation) ** 2, dim=-1)
+        rot_res = so3_log(target_rotation.transpose(-1, -2) @ observed_rotation)
+        rot_sq = torch.sum(rot_res ** 2, dim=-1)
+        return {
+            "rig_relative_position": self.robust_mean(
+                pos_sq, float(self.cfg["sigma_relative_position"])
+            ),
+            "rig_relative_rotation": self.robust_mean(
+                rot_sq, float(self.cfg["sigma_relative_rotation"])
+            ),
+            "rig_relative_position_rmse": torch.sqrt(pos_sq.mean().clamp_min(0.0)),
+            "rig_relative_rotation_rmse": torch.sqrt(rot_sq.mean().clamp_min(0.0)),
         }
 
     def point_loss(self):
@@ -210,10 +309,11 @@ class RigAwareJointModel(torch.nn.Module):
         t_a = chunk_translation[self.loop_chunk_a]
         t_b = chunk_translation[self.loop_chunk_b]
 
-        pred_log_scale = log_s_b - log_s_a
-        pred_rotation = r_b @ r_a.transpose(-1, -2)
-        pred_translation = t_b - torch.exp(pred_log_scale)[:, None] * torch.einsum(
-            "nij,nj->ni", pred_rotation, t_a
+        # Loop measurements map chunk A coordinates into chunk B coordinates.
+        pred_log_scale = log_s_a - log_s_b
+        pred_rotation = r_b.transpose(-1, -2) @ r_a
+        pred_translation = torch.exp(-log_s_b)[:, None] * torch.einsum(
+            "nij,nj->ni", r_b.transpose(-1, -2), t_a - t_b
         )
 
         scale_sq = (pred_log_scale - self.loop_log_scale) ** 2
@@ -234,12 +334,18 @@ class RigAwareJointModel(torch.nn.Module):
         kappa = self.intrinsics()
         k_prior_sq = torch.sum((kappa - self.intrinsic_prior) ** 2, dim=-1)
         log_scale, _, chunk_translation = self.sim3()
-        _, _, _, et = self.rig()
+        _, _, extrinsic_rotation, et = self.rig()
         chunk_scale_sq = (log_scale - self.chunk_log_scale_prior) ** 2
         chunk_rot_sq = torch.sum((self.chunk_rotvec - self.chunk_rotvec_prior) ** 2, dim=-1)
         chunk_trans_sq = torch.sum((chunk_translation - self.chunk_translation_prior) ** 2, dim=-1)
-        extr_rot_sq = torch.sum((self.extrinsic_rotvec - self.extrinsic_rotvec_prior) ** 2, dim=-1)
-        ext_sq = torch.sum(et ** 2, dim=-1) / (float(self.cfg["sigma_rig_size"]) ** 2)
+        extrinsic_rotation_prior = so3_exp(self.extrinsic_rotvec_prior)
+        extr_rot_res = so3_log(extrinsic_rotation_prior.transpose(-1, -2) @ extrinsic_rotation)
+        extr_rot_sq = torch.sum(extr_rot_res ** 2, dim=-1) / (
+            float(self.cfg["sigma_extrinsic_rotation"]) ** 2
+        )
+        ext_sq = torch.sum((et - self.extrinsic_translation_prior) ** 2, dim=-1) / (
+            float(self.cfg["sigma_extrinsic_translation"]) ** 2
+        )
         return {
             "intrinsic_prior": k_prior_sq.mean(),
             "extrinsic_prior": ext_sq.mean(),
@@ -254,6 +360,8 @@ class RigAwareJointModel(torch.nn.Module):
     def forward(self):
         losses = {}
         losses.update(self.rig_loss())
+        losses.update(self.front_anchor_loss())
+        losses.update(self.relative_rig_loss())
         losses.update(self.point_loss())
         losses.update(self.reprojection_loss())
         losses.update(self.loop_loss())
@@ -261,6 +369,10 @@ class RigAwareJointModel(torch.nn.Module):
         total = (
             float(self.cfg["lambda_rig_position"]) * losses["rig_position"]
             + float(self.cfg["lambda_rig_rotation"]) * losses["rig_rotation"]
+            + float(self.cfg["lambda_front_position"]) * losses["front_position"]
+            + float(self.cfg["lambda_front_rotation"]) * losses["front_rotation"]
+            + float(self.cfg["lambda_relative_position"]) * losses["rig_relative_position"]
+            + float(self.cfg["lambda_relative_rotation"]) * losses["rig_relative_rotation"]
             + float(self.cfg["lambda_point"]) * losses["point"]
             + float(self.cfg["lambda_reproj"]) * losses["reprojection"]
             + float(self.cfg["lambda_loop"]) * (

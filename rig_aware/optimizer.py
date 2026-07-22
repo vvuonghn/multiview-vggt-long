@@ -18,29 +18,20 @@ def _select_device(cfg):
     return torch.device("cpu")
 
 
-def _phase_parameter_groups(model):
-    return {
-        "coarse": [
-            model.chunk_log_scale,
-            model.chunk_rotvec,
-            model.chunk_translation,
-            model.body_rotvec,
-            model.body_center,
-        ],
-        "fine": [
-            model.chunk_log_scale,
-            model.chunk_rotvec,
-            model.chunk_translation,
-            model.body_rotvec,
-            model.body_center,
-            model.extrinsic_rotvec,
-            model.extrinsic_translation,
-            model.log_fx,
-            model.log_fy,
-            model.cx,
-            model.cy,
-        ],
-    }
+def _phase_parameter_groups(model, cfg):
+    coarse = [
+        model.chunk_log_scale,
+        model.chunk_rotvec,
+        model.chunk_translation,
+        model.body_rotvec,
+        model.body_center,
+    ]
+    fine = list(coarse)
+    if cfg.get("optimize_extrinsic", True):
+        fine.extend([model.extrinsic_rotvec, model.extrinsic_translation])
+    if cfg.get("optimize_intrinsic", False):
+        fine.extend([model.log_fx, model.log_fy, model.cx, model.cy])
+    return {"coarse": coarse, "fine": fine}
 
 
 def _set_trainable_parameters(model, trainable_params):
@@ -121,7 +112,8 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
     print(
         "[RigAware] Joint optimization: "
         f"{len(data.obs_chunk)} pose obs, {len(data.point_chunk_a)} point edges, "
-        f"{len(data.reproj_chunk)} reproj obs, {len(data.loop_chunk_a)} loop edges, device={device}"
+        f"{len(data.rig_rel_chunk)} relative rig edges, {len(data.reproj_chunk)} reproj obs, "
+        f"{len(data.loop_chunk_a)} loop edges, device={device}"
     )
     print(
         "[RigAware] init "
@@ -137,7 +129,7 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
     scheduler_patience = int(cfg.get("scheduler_patience", 30))
     scheduler_factor = float(cfg.get("scheduler_factor", 0.5))
     early_stop_patience = int(cfg.get("early_stop_patience", 80))
-    param_groups = _phase_parameter_groups(model)
+    param_groups = _phase_parameter_groups(model, cfg)
     global_iteration = 0
     last_best_global_iteration = -1
 
@@ -191,6 +183,10 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
                     f"total={row['total']:.6g} "
                     f"rig_pos_rmse={row['rig_position_rmse']:.6g} "
                     f"rig_rot_rmse={row['rig_rotation_rmse']:.6g} "
+                    f"front_pos_rmse={row['front_position_rmse']:.6g} "
+                    f"front_rot_rmse={row['front_rotation_rmse']:.6g} "
+                    f"relative_pos_rmse={row['rig_relative_position_rmse']:.6g} "
+                    f"relative_rot_rmse={row['rig_relative_rotation_rmse']:.6g} "
                     f"point_rmse={row['point_rmse']:.6g} "
                     f"loop_trans_rmse={row.get('loop_translation_rmse', 0.0):.6g} "
                     f"loop_rot_rmse={row.get('loop_rotation_rmse', 0.0):.6g} "
@@ -220,11 +216,14 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
         "best_iteration": int(best_iteration),
         "transform_delta": _transform_diagnostics(export, data),
         "num_camera_pose_observations": int(len(data.obs_chunk)),
+        "num_relative_rig_constraints": int(len(data.rig_rel_chunk)),
         "num_pairwise_point_edges": int(len(data.point_chunk_a)),
         "num_reprojection_observations": int(len(data.reproj_chunk)),
         "num_loop_constraints": int(len(data.loop_chunk_a)),
         "camera_order": data.camera_order,
         "reference_camera": data.reference_camera,
+        "optimize_extrinsic": bool(cfg.get("optimize_extrinsic", True)),
+        "optimize_intrinsic": bool(cfg.get("optimize_intrinsic", False)),
     }
     _write_outputs(runner.output_dir, data, export, history, diagnostics)
     absolute_sim3 = [

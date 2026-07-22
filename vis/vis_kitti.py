@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+import multiprocessing as mp
 import os
 from pathlib import Path
+import shutil
+import subprocess
 from typing import Dict, List, Tuple
 
 import cv2
@@ -17,8 +20,10 @@ CAMERA_LABELS = {
 }
 DEFAULT_PC_CAMERA_OFFSET = (0.0, 0.0, 0.0)
 DEFAULT_PC_FOV_SCALE = 1.0
+DEFAULT_MAX_POINTS = 1_000_000
 DEFAULT_MAX_DEPTH = 90.0
 DEFAULT_POINT_RADIUS = 1
+PROJECTION_BATCH_SIZE = 2_000_000
 
 
 _WORKER_CTX = None
@@ -356,19 +361,75 @@ def try_load_ply(path: Path, max_points: int, seed: int) -> Tuple[np.ndarray, np
         idx = rng.choice(len(points), size=max_points, replace=False)
         points = points[idx]
         colors = colors[idx]
+    # Workers only read these arrays.  Marking them read-only keeps Linux fork's
+    # copy-on-write pages shared instead of accidentally duplicating the cloud.
+    points.setflags(write=False)
+    colors.setflags(write=False)
     return points, colors
 
 
-def open_video_writer(out_path: Path, fps: float, size: Tuple[int, int]) -> cv2.VideoWriter:
+def open_video_writer(
+    out_path: Path,
+    fps: float,
+    size: Tuple[int, int],
+) -> Tuple[cv2.VideoWriter, Path, str]:
     suffix = out_path.suffix.lower()
-    codec_candidates = ["avc1", "H264", "mp4v"] if suffix == ".mp4" else ["MJPG", "XVID"]
+    h264_codecs = ["avc1", "H264", "x264"]
+    codec_candidates = h264_codecs if suffix == ".mp4" else ["MJPG", "XVID"]
     for codec in codec_candidates:
         writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*codec), fps, size)
         if writer.isOpened():
             print(f"[vis_kitti] using video codec {codec}")
-            return writer
+            return writer, out_path, codec
+        writer.release()
+
+    if suffix == ".mp4":
+        temp_path = out_path.with_name(f"{out_path.stem}.tmp.mp4")
+        writer = cv2.VideoWriter(
+            str(temp_path),
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            fps,
+            size,
+        )
+        if writer.isOpened():
+            print("[vis_kitti] using temporary codec mp4v; transcoding final output to H.264")
+            return writer, temp_path, "mp4v"
         writer.release()
     raise RuntimeError(f"Could not open video writer for {out_path}")
+
+
+def ensure_h264_video(temp_path: Path, out_path: Path, codec: str) -> None:
+    if temp_path == out_path and codec in {"avc1", "H264", "x264"}:
+        return
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise RuntimeError(
+            "OpenCV could not write H.264 directly and ffmpeg was not found for transcoding. "
+            f"Temporary video remains at {temp_path}."
+        )
+
+    transcode_path = out_path.with_name(f"{out_path.stem}.h264.tmp{out_path.suffix}")
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(temp_path),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(transcode_path),
+        ],
+        check=True,
+    )
+    transcode_path.replace(out_path)
+    if temp_path != out_path and temp_path.exists():
+        temp_path.unlink()
+    print("[vis_kitti] transcoded final video to H.264")
 
 
 def project_points(
@@ -382,23 +443,46 @@ def project_points(
     height, width = image_shape
     world2cam = np.linalg.inv(cam2world).astype(np.float32)
     points = points_world.astype(np.float32, copy=False)
-    points_cam = points @ world2cam[:3, :3].T + world2cam[:3, 3]
-    z = points_cam[:, 2]
-    valid = (z > 0.5) & (z < max_depth)
-    points_cam = points_cam[valid]
-    z = z[valid]
-    colors = colors[valid]
     K32 = K.astype(np.float32, copy=False)
-    uv = points_cam @ K32.T
-    uv = uv[:, :2] / uv[:, 2:3]
-    valid_uv = (
-        (uv[:, 0] >= 0)
-        & (uv[:, 0] < width)
-        & (uv[:, 1] >= 0)
-        & (uv[:, 1] < height)
-        & np.isfinite(uv).all(axis=1)
+    uv_parts = []
+    depth_parts = []
+    color_parts = []
+    for start in range(0, len(points), PROJECTION_BATCH_SIZE):
+        stop = min(start + PROJECTION_BATCH_SIZE, len(points))
+        points_cam = points[start:stop] @ world2cam[:3, :3].T + world2cam[:3, 3]
+        z = points_cam[:, 2]
+        valid = (z > 0.5) & (z < max_depth)
+        if not np.any(valid):
+            continue
+        points_cam = points_cam[valid]
+        z = z[valid]
+        batch_colors = colors[start:stop][valid]
+        uv = points_cam @ K32.T
+        uv = uv[:, :2] / uv[:, 2:3]
+        valid_uv = (
+            (uv[:, 0] >= 0)
+            & (uv[:, 0] < width)
+            & (uv[:, 1] >= 0)
+            & (uv[:, 1] < height)
+            & np.isfinite(uv).all(axis=1)
+        )
+        if not np.any(valid_uv):
+            continue
+        uv_parts.append(uv[valid_uv].astype(np.int32))
+        depth_parts.append(z[valid_uv].astype(np.float32))
+        color_parts.append(batch_colors[valid_uv])
+
+    if not uv_parts:
+        return (
+            np.empty((0, 2), dtype=np.int32),
+            np.empty((0,), dtype=np.float32),
+            np.empty((0, 3), dtype=np.uint8),
+        )
+    return (
+        np.concatenate(uv_parts),
+        np.concatenate(depth_parts),
+        np.concatenate(color_parts),
     )
-    return uv[valid_uv].astype(np.int32), z[valid_uv].astype(np.float32), colors[valid_uv]
 
 
 def draw_rgb_points(image: np.ndarray, uv: np.ndarray, depth: np.ndarray, colors: np.ndarray, radius: int) -> None:
@@ -487,8 +571,8 @@ def make_frame(
     cameras: List[str],
     poses_by_camera: Dict[str, np.ndarray],
     gt_poses: np.ndarray | None,
-    center_poses: np.ndarray,
-    center_intrinsics: np.ndarray | None,
+    pc_poses: np.ndarray,
+    pc_intrinsics: np.ndarray | None,
     pointcloud: Tuple[np.ndarray, np.ndarray] | None,
     pc_camera_offset: Tuple[float, float, float],
     pc_fov_scale: float,
@@ -523,10 +607,10 @@ def make_frame(
     canvas[bottom_y : bottom_y + bottom_h, pad : pad + panel_w] = traj_panel
 
     if pointcloud is not None:
-        pc_pose = apply_local_camera_offset(center_poses[frame_idx], pc_camera_offset)
-        if center_intrinsics is not None and frame_idx < len(center_intrinsics):
+        pc_pose = apply_local_camera_offset(pc_poses[frame_idx], pc_camera_offset)
+        if pc_intrinsics is not None and frame_idx < len(pc_intrinsics):
             pc_K = scale_intrinsic_to_canvas(
-                intrinsic4_to_matrix(center_intrinsics[frame_idx]),
+                intrinsic4_to_matrix(pc_intrinsics[frame_idx]),
                 (panel_w, bottom_h),
             )
         else:
@@ -551,11 +635,6 @@ def make_frame(
     return canvas
 
 
-def _init_worker(ctx: dict) -> None:
-    global _WORKER_CTX
-    _WORKER_CTX = ctx
-
-
 def _render_frame_worker(frame_idx: int) -> np.ndarray:
     ctx = _WORKER_CTX
     if ctx is None:
@@ -568,8 +647,8 @@ def _render_frame_worker(frame_idx: int) -> np.ndarray:
         ctx["cameras"],
         ctx["poses_by_camera"],
         ctx["gt_poses"],
-        ctx["center_poses"],
-        ctx["center_intrinsics"],
+        ctx["pc_poses"],
+        ctx["pc_intrinsics"],
         ctx["pointcloud"],
         ctx["pc_camera_offset"],
         ctx["pc_fov_scale"],
@@ -592,11 +671,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pred", type=Path, required=True, help="VGGT-Long run output directory.")
     parser.add_argument("--out", type=Path, default=None, help="Output MP4 path. Defaults to <pred>/kitti_multiview.mp4.")
     parser.add_argument("--cameras", default="image_2,image_3", help="Comma-separated KITTI camera folders.")
+    parser.add_argument(
+        "--pc-camera",
+        default=None,
+        help="Camera pose/intrinsic used for point-cloud POV. Defaults to the first entry in --cameras.",
+    )
     parser.add_argument("--fps", type=float, default=8.0)
     parser.add_argument("--width", type=int, default=1920)
     parser.add_argument("--height", type=int, default=1080)
     parser.add_argument("--max-frames", type=int, default=0, help="Limit rendered frames. <=0 renders all common timestamps.")
-    parser.add_argument("--max-points", type=int, default=250000, help="Max PLY points for top-down panel. <=0 keeps all points.")
+    parser.add_argument(
+        "--max-points",
+        type=int,
+        default=DEFAULT_MAX_POINTS,
+        help="Maximum random sample used for point-cloud rendering. <=0 keeps every point.",
+    )
     parser.add_argument("--max-depth", type=float, default=DEFAULT_MAX_DEPTH)
     parser.add_argument("--point-radius", type=int, default=DEFAULT_POINT_RADIUS)
     parser.add_argument(
@@ -605,7 +694,7 @@ def parse_args() -> argparse.Namespace:
         nargs=3,
         default=DEFAULT_PC_CAMERA_OFFSET,
         metavar=("X", "Y", "Z"),
-        help="Virtual point-cloud camera offset in stereo-center local coordinates.",
+        help="Virtual point-cloud camera offset in the selected --pc-camera local coordinates.",
     )
     parser.add_argument(
         "--pc-fov-scale",
@@ -634,6 +723,11 @@ def main() -> None:
     if args.image_dir is not None:
         stems, tracks = load_image_tracks(args.image_dir, cameras)
     poses_by_camera = load_pred_poses(args.pred, cameras)
+    pc_camera = args.pc_camera or cameras[0]
+    if pc_camera not in poses_by_camera:
+        raise ValueError(
+            f"--pc-camera '{pc_camera}' is unavailable; choose one of {list(poses_by_camera)}"
+        )
     frame_count = min(len(poses) for poses in poses_by_camera.values())
     if stems is not None:
         frame_count = min(frame_count, len(stems))
@@ -653,10 +747,17 @@ def main() -> None:
     else:
         center_poses = center_poses[:frame_count]
     intrinsics_by_camera = load_pred_intrinsics(args.pred, cameras, frame_count)
-    center_intrinsics = center_intrinsic_sequence(intrinsics_by_camera, cameras, frame_count)
-    if center_intrinsics is not None:
-        frame_count = min(frame_count, len(center_intrinsics))
-        center_poses = center_poses[:frame_count]
+    pc_poses = poses_by_camera[pc_camera][:frame_count]
+    pc_intrinsics = intrinsics_by_camera.get(pc_camera)
+    if pc_intrinsics is not None:
+        frame_count = min(frame_count, len(pc_intrinsics))
+        pc_intrinsics = pc_intrinsics[:frame_count]
+    center_poses = center_poses[:frame_count]
+    pc_poses = pc_poses[:frame_count]
+    print(
+        f"[vis_kitti] Point-cloud POV uses camera '{pc_camera}' "
+        f"with local offset {tuple(args.pc_camera_offset)}"
+    )
 
     ply_path = args.pred / "pcd" / "combined_pcd.ply"
     pointcloud = try_load_ply(ply_path, args.max_points, args.seed)
@@ -667,10 +768,21 @@ def main() -> None:
 
     out_path = args.out or (args.pred / "kitti_multiview.mp4")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    writer = open_video_writer(out_path, args.fps, (args.width, args.height))
+    writer, writer_path, writer_codec = open_video_writer(
+        out_path,
+        args.fps,
+        (args.width, args.height),
+    )
 
-    workers = os.cpu_count() if args.workers <= 0 else args.workers
+    auto_workers = args.workers <= 0
+    workers = os.cpu_count() if auto_workers else args.workers
     workers = max(1, workers or 1)
+    if auto_workers and args.max_points <= 0:
+        workers = min(workers, 4)
+        print(
+            f"[vis_kitti] full-cloud mode: auto-limiting to {workers} workers; "
+            "pass --workers explicitly to override"
+        )
 
     if workers <= 1:
         frame_iter = (
@@ -682,8 +794,8 @@ def main() -> None:
                 cameras,
                 poses_by_camera,
                 gt_poses,
-                center_poses,
-                center_intrinsics,
+                pc_poses,
+                pc_intrinsics,
                 pointcloud,
                 tuple(args.pc_camera_offset),
                 args.pc_fov_scale,
@@ -707,8 +819,8 @@ def main() -> None:
             "cameras": cameras,
             "poses_by_camera": poses_by_camera,
             "gt_poses": gt_poses,
-            "center_poses": center_poses,
-            "center_intrinsics": center_intrinsics,
+            "pc_poses": pc_poses,
+            "pc_intrinsics": pc_intrinsics,
             "pointcloud": pointcloud,
             "pc_camera_offset": tuple(args.pc_camera_offset),
             "pc_fov_scale": args.pc_fov_scale,
@@ -717,12 +829,25 @@ def main() -> None:
             "width": args.width,
             "height": args.height,
         }
-        with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker, initargs=(ctx,)) as pool:
-            for frame_idx, frame in enumerate(pool.map(_render_frame_worker, range(frame_count), chunksize=1)):
-                writer.write(np.ascontiguousarray(frame))
-                if frame_idx == 0 or (frame_idx + 1) % 50 == 0 or frame_idx + 1 == frame_count:
-                    print(f"[vis_kitti] rendered {frame_idx + 1}/{frame_count}")
+        if "fork" not in mp.get_all_start_methods():
+            raise RuntimeError(
+                "Shared point-cloud rendering requires the multiprocessing 'fork' start method"
+            )
+        # Set the context before forking. Workers inherit the same read-only NumPy
+        # buffers via copy-on-write; only their per-frame projection buffers differ.
+        global _WORKER_CTX
+        _WORKER_CTX = ctx
+        print("[vis_kitti] point cloud is shared read-only across forked workers")
+        try:
+            with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("fork")) as pool:
+                for frame_idx, frame in enumerate(pool.map(_render_frame_worker, range(frame_count), chunksize=1)):
+                    writer.write(np.ascontiguousarray(frame))
+                    if frame_idx == 0 or (frame_idx + 1) % 50 == 0 or frame_idx + 1 == frame_count:
+                        print(f"[vis_kitti] rendered {frame_idx + 1}/{frame_count}")
+        finally:
+            _WORKER_CTX = None
     writer.release()
+    ensure_h264_video(writer_path, out_path, writer_codec)
     print(f"[vis_kitti] saved {out_path}")
 
 

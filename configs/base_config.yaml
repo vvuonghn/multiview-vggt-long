@@ -48,6 +48,8 @@ Model:
     reference_camera: null
     max_iterations: 300
     learning_rate: 0.03
+    optimize_extrinsic: true
+    optimize_intrinsic: false
     device: "cuda"
     dtype: "float32"
     print_every: 25
@@ -55,17 +57,27 @@ Model:
     reproj_points_per_frame: 256
     seed: 42
     robust_loss: "cauchy"
-    lambda_rig_position: 1.0
-    lambda_rig_rotation: 1.0
+    lambda_rig_position: 0.5
+    lambda_rig_rotation: 0.5
+    lambda_front_position: 2.0
+    lambda_front_rotation: 2.0
+    lambda_relative_position: 1.0
+    lambda_relative_rotation: 1.0
     lambda_point: 1.0
     lambda_reproj: 0.0
     lambda_intrinsic_prior: 0.0001
-    lambda_extrinsic_prior: 0.0001
+    lambda_extrinsic_prior: 0.1
+    lambda_extrinsic_rotation_prior: 0.1
     sigma_position: 1.0
     sigma_rotation: 0.05
+    sigma_front_position: 1.0
+    sigma_front_rotation: 0.05
+    sigma_relative_position: 0.25
+    sigma_relative_rotation: 0.05
     sigma_point: 1.0
     sigma_pixel: 4.0
-    sigma_rig_size: 10.0
+    sigma_extrinsic_translation: 0.25
+    sigma_extrinsic_rotation: 0.035
     min_depth: 0.000001
 
   Pointcloud_Save:

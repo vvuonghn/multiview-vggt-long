@@ -18,6 +18,12 @@ class RigAwareData:
     obs_camera: np.ndarray
     obs_rotation: np.ndarray
     obs_center: np.ndarray
+    rig_rel_chunk: np.ndarray
+    rig_rel_camera: np.ndarray
+    rig_rel_ref_rotation: np.ndarray
+    rig_rel_ref_center: np.ndarray
+    rig_rel_cam_rotation: np.ndarray
+    rig_rel_cam_center: np.ndarray
     point_chunk_a: np.ndarray
     point_chunk_b: np.ndarray
     point_a: np.ndarray
@@ -72,6 +78,39 @@ def _absolute_sim3_from_sequential(sequential, chunk_count):
     for s, r, t in accumulated:
         absolute.append((float(s), np.asarray(r, dtype=np.float64), np.asarray(t, dtype=np.float64)))
     return absolute
+
+
+def _build_relative_rig_edges(observations, reference_camera_idx):
+    by_key = {
+        (obs["chunk_idx"], obs["time_idx"], obs["camera_idx"]): obs
+        for obs in observations
+    }
+    edges = []
+    for obs in observations:
+        if obs["camera_idx"] == reference_camera_idx:
+            continue
+        ref = by_key.get((obs["chunk_idx"], obs["time_idx"], reference_camera_idx))
+        if ref is not None:
+            edges.append((ref, obs))
+
+    if not edges:
+        return (
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            np.empty((0, 3, 3), dtype=np.float64),
+            np.empty((0, 3), dtype=np.float64),
+            np.empty((0, 3, 3), dtype=np.float64),
+            np.empty((0, 3), dtype=np.float64),
+        )
+
+    return (
+        np.asarray([ref["chunk_idx"] for ref, _ in edges], dtype=np.int64),
+        np.asarray([cam["camera_idx"] for _, cam in edges], dtype=np.int64),
+        np.stack([ref["rotation"] for ref, _ in edges], axis=0),
+        np.stack([ref["center"] for ref, _ in edges], axis=0),
+        np.stack([cam["rotation"] for _, cam in edges], axis=0),
+        np.stack([cam["center"] for _, cam in edges], axis=0),
+    )
 
 
 def _sample_point_edges(chunk_a, chunk_b, range_a, range_b, alignment_count, overlap, max_edges, seed):
@@ -222,6 +261,10 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
         obs["global_center_init"] = s * (r @ obs["center"]) + t
 
     ref_idx = camera_to_idx[ref_camera]
+    observations_by_key = {
+        (obs["chunk_idx"], obs["time_idx"], obs["camera_idx"]): obs
+        for obs in observations
+    }
     extr_r, extr_t = [], []
     for cam_idx in range(camera_count):
         if cam_idx == ref_idx:
@@ -229,15 +272,16 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
             extr_t.append(np.zeros(3, dtype=np.float64))
             continue
         rel_rs, rel_ts = [], []
-        for time_idx in range(time_count):
-            refs = [o for o in observations if o["time_idx"] == time_idx and o["camera_idx"] == ref_idx]
-            cams = [o for o in observations if o["time_idx"] == time_idx and o["camera_idx"] == cam_idx]
-            for ref in refs:
-                for cam in cams:
-                    rr = ref["global_rotation_init"].T @ cam["global_rotation_init"]
-                    tt = ref["global_rotation_init"].T @ (cam["global_center_init"] - ref["global_center_init"])
-                    rel_rs.append(rr)
-                    rel_ts.append(tt)
+        for cam in observations:
+            if cam["camera_idx"] != cam_idx:
+                continue
+            ref = observations_by_key.get((cam["chunk_idx"], cam["time_idx"], ref_idx))
+            if ref is None:
+                continue
+            rr = ref["global_rotation_init"].T @ cam["global_rotation_init"]
+            tt = ref["global_rotation_init"].T @ (cam["global_center_init"] - ref["global_center_init"])
+            rel_rs.append(rr)
+            rel_ts.append(tt)
         extr_r.append(_rotation_average(rel_rs))
         extr_t.append(np.median(np.stack(rel_ts, axis=0), axis=0) if rel_ts else np.zeros(3, dtype=np.float64))
 
@@ -255,6 +299,8 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
             cand_c.append(cb)
         body_rs.append(_rotation_average(cand_r))
         body_cs.append(np.median(np.stack(cand_c, axis=0), axis=0) if cand_c else np.zeros(3, dtype=np.float64))
+
+    relative_rig = _build_relative_rig_edges(observations, ref_idx)
 
     edge_parts = []
     alignment_count = int(getattr(runner, "chunk_alignment", runner.overlap))
@@ -333,6 +379,12 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
         obs_camera=np.asarray([o["camera_idx"] for o in observations], dtype=np.int64),
         obs_rotation=np.stack([o["rotation"] for o in observations], axis=0),
         obs_center=np.stack([o["center"] for o in observations], axis=0),
+        rig_rel_chunk=relative_rig[0],
+        rig_rel_camera=relative_rig[1],
+        rig_rel_ref_rotation=relative_rig[2],
+        rig_rel_ref_center=relative_rig[3],
+        rig_rel_cam_rotation=relative_rig[4],
+        rig_rel_cam_center=relative_rig[5],
         point_chunk_a=point_chunk_a,
         point_chunk_b=point_chunk_b,
         point_a=point_a,

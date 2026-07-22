@@ -1,0 +1,115 @@
+import math
+import unittest
+from copy import deepcopy
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from rig_aware.config import DEFAULT_RIG_AWARE_CONFIG
+from rig_aware.model import RigAwareJointModel
+
+
+def _empty(shape, dtype=np.float64):
+    return np.empty(shape, dtype=dtype)
+
+
+def _make_data(chunk_count=1):
+    identity = np.eye(3, dtype=np.float64)
+    return SimpleNamespace(
+        camera_order=["FRONT", "SIDE"],
+        reference_camera="FRONT",
+        obs_chunk=np.array([0, 0], dtype=np.int64),
+        obs_time=np.array([0, 0], dtype=np.int64),
+        obs_camera=np.array([0, 1], dtype=np.int64),
+        obs_rotation=np.stack([identity, identity]),
+        obs_center=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        rig_rel_chunk=np.array([0], dtype=np.int64),
+        rig_rel_camera=np.array([1], dtype=np.int64),
+        rig_rel_ref_rotation=identity[None],
+        rig_rel_ref_center=np.array([[0.0, 0.0, 0.0]]),
+        rig_rel_cam_rotation=identity[None],
+        rig_rel_cam_center=np.array([[1.0, 0.0, 0.0]]),
+        point_chunk_a=_empty(0, np.int64),
+        point_chunk_b=_empty(0, np.int64),
+        point_a=_empty((0, 3)),
+        point_b=_empty((0, 3)),
+        point_weight=_empty(0),
+        reproj_chunk=_empty(0, np.int64),
+        reproj_time=_empty(0, np.int64),
+        reproj_camera=_empty(0, np.int64),
+        reproj_point=_empty((0, 3)),
+        reproj_pixel=_empty((0, 2)),
+        loop_chunk_a=_empty(0, np.int64),
+        loop_chunk_b=_empty(0, np.int64),
+        loop_log_scale=_empty(0),
+        loop_rotvec=_empty((0, 3)),
+        loop_translation=_empty((0, 3)),
+        intrinsic_init=np.stack([identity, identity]),
+        log_scale_init=np.zeros(chunk_count, dtype=np.float64),
+        chunk_rotvec_init=np.zeros((chunk_count, 3), dtype=np.float64),
+        chunk_translation_init=np.zeros((chunk_count, 3), dtype=np.float64),
+        body_rotvec_init=np.zeros((1, 3), dtype=np.float64),
+        body_center_init=np.zeros((1, 3), dtype=np.float64),
+        extrinsic_rotvec_init=np.zeros((2, 3), dtype=np.float64),
+        extrinsic_translation_init=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+    )
+
+
+def _make_model(data):
+    cfg = deepcopy(DEFAULT_RIG_AWARE_CONFIG)
+    cfg["dtype"] = "float64"
+    return RigAwareJointModel(data, cfg, device=torch.device("cpu"))
+
+
+class RigAwareModelTest(unittest.TestCase):
+    def test_front_anchor_and_relative_rig_are_zero_for_consistent_rig(self):
+        model = _make_model(_make_data())
+
+        front = model.front_anchor_loss()
+        relative = model.relative_rig_loss()
+
+        self.assertLess(front["front_position_rmse"].item(), 1e-10)
+        self.assertLess(front["front_rotation_rmse"].item(), 1e-10)
+        self.assertLess(relative["rig_relative_position_rmse"].item(), 1e-10)
+        self.assertLess(relative["rig_relative_rotation_rmse"].item(), 1e-10)
+
+    def test_extrinsic_prior_is_around_initial_calibration(self):
+        model = _make_model(_make_data())
+        initial = model.prior_loss()
+        self.assertLess(initial["extrinsic_prior"].item(), 1e-10)
+        self.assertLess(initial["extrinsic_rotation_prior"].item(), 1e-10)
+
+        with torch.no_grad():
+            model.extrinsic_translation[1, 1] += 0.1
+            model.extrinsic_rotvec[1, 2] += 0.05
+        perturbed = model.prior_loss()
+        self.assertGreater(perturbed["extrinsic_prior"].item(), 0.0)
+        self.assertGreater(perturbed["extrinsic_rotation_prior"].item(), 0.0)
+
+    def test_loop_loss_uses_chunk_a_to_chunk_b_measurement(self):
+        data = _make_data(chunk_count=2)
+        angle = math.pi / 2.0
+        rotation_b = np.array(
+            [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        translation_b = np.array([3.0, 4.0, 5.0], dtype=np.float64)
+        data.log_scale_init[1] = math.log(2.0)
+        data.chunk_rotvec_init[1] = np.array([0.0, 0.0, angle])
+        data.chunk_translation_init[1] = translation_b
+        data.loop_chunk_a = np.array([0], dtype=np.int64)
+        data.loop_chunk_b = np.array([1], dtype=np.int64)
+        data.loop_log_scale = np.array([math.log(0.5)], dtype=np.float64)
+        data.loop_rotvec = np.array([[0.0, 0.0, -angle]], dtype=np.float64)
+        data.loop_translation = (0.5 * rotation_b.T @ (-translation_b))[None]
+
+        loop = _make_model(data).loop_loss()
+
+        self.assertLess(loop["loop_scale_rmse"].item(), 1e-10)
+        self.assertLess(loop["loop_rotation_rmse"].item(), 1e-10)
+        self.assertLess(loop["loop_translation_rmse"].item(), 1e-10)
+
+
+if __name__ == "__main__":
+    unittest.main()

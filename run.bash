@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export CUDA_VISIBLE_DEVICES=0
+export CUDA_VISIBLE_DEVICES=1
 
 dataset="waymo"
 data_root="data/${dataset}"
@@ -11,7 +11,7 @@ run_root="${output_root}/${run_time}"
 config_path="configs/multiview-waymo.yaml"
 
 scene_ls=(
-    183829460855609442
+    # 183829460855609442
     3156155872654629090
     3461811179177118163
     4058410353286511411
@@ -49,10 +49,20 @@ for scene in "${scene_ls[@]}"; do
                 --config "${config_path}" \
                 --save_dir "${scene_run_dir}" # add --disable_sky_mask here to skip sky masking
 
-            # Step 2: evaluate directly from combined_pcd.ply and camera_poses_all_views.txt.
+            # Step 2a: evaluate the sequential Sim3-only baseline.
+            python eval/eval_waymo.py \
+                --GT "${data_folder}" \
+                --pred "${scene_run_dir}/_alignment_variants/sim3" \
+                --report_dir "${scene_run_dir}/sim3" \
+                --config "${config_path}" \
+                --eval_pcd \
+                --eval_traj
+
+            # Step 2b: evaluate the final Sim3 + rig-aware reconstruction.
             python eval/eval_waymo.py \
                 --GT "${data_folder}" \
                 --pred "${scene_run_dir}" \
+                --report_dir "${scene_run_dir}/sim3+rig_aware" \
                 --config "${config_path}" \
                 --eval_pcd \
                 --eval_traj

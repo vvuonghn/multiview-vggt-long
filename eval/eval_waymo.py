@@ -200,10 +200,20 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--GT", required=True, type=Path, help="Waymo GT scene directory")
     parser.add_argument("--pred", required=True, type=Path, help="Run directory containing pcd/combined_pcd.ply")
+    parser.add_argument(
+        "--report_dir",
+        type=Path,
+        default=None,
+        help="Directory for eval_traj.png, eval_traj.ply, and eval_metrics.json; defaults to --pred.",
+    )
     parser.add_argument("--config", type=Path, default=None, help="Optional config with Model.camera_order/traj_camera")
     parser.add_argument("--eval_pcd", action="store_true")
     parser.add_argument("--eval_traj", action="store_true")
     parser.add_argument("--eval_traj_plot_path", default=None)
+    parser.add_argument("--eval_traj_ply_path", default=None)
+    parser.add_argument("--eval_traj_3d_plot_path", default=None)
+    parser.add_argument("--traj_camera_scale", type=float, default=None)
+    parser.add_argument("--traj_camera_stride", type=int, default=1)
     parser.add_argument("--max_error", type=float, default=10.0)
     parser.add_argument("--workers", type=int, default=None, help="CPU workers for KD-tree query; default uses all CPUs")
     parser.add_argument("--poses_name", default="camera_poses_all_views.txt")
@@ -227,6 +237,12 @@ def main() -> None:
 
     gt_dir = args.GT.expanduser().resolve()
     pred_dir = args.pred.expanduser().resolve()
+    report_dir = (
+        args.report_dir.expanduser().resolve()
+        if args.report_dir is not None
+        else pred_dir
+    )
+    report_dir.mkdir(parents=True, exist_ok=True)
     config = load_yaml_config(args.config.expanduser().resolve() if args.config else None).get("Model", {})
 
     camera_order = args.camera_order or parse_camera_list(config.get("camera_order", DEFAULT_CAMERA_ORDER))
@@ -243,16 +259,25 @@ def main() -> None:
         camera_order=camera_order,
         traj_camera=traj_camera,
     )
+    print(f"Trajectory visualization uses only camera: {traj_camera}")
 
     eval_traj_plot_path = args.eval_traj_plot_path
     if eval_traj_plot_path is None and args.eval_traj:
-        eval_traj_plot_path = str(pred_dir / "eval_traj.png")
+        eval_traj_plot_path = str(report_dir / "eval_traj.png")
+    eval_traj_ply_path = args.eval_traj_ply_path
+    if eval_traj_ply_path is None and args.eval_traj:
+        eval_traj_ply_path = str(report_dir / "eval_traj.ply")
+    eval_traj_3d_plot_path = args.eval_traj_3d_plot_path
 
     R_a, t_a, s, _, traj_metrics = align_pred_cam2world_to_gt(
         gt_cam2world,
         pred_cam2world,
         visualize=False,
         save_plot_path=eval_traj_plot_path if args.eval_traj else None,
+        save_ply_path=eval_traj_ply_path if args.eval_traj else None,
+        save_3d_plot_path=eval_traj_3d_plot_path if args.eval_traj else None,
+        camera_scale=args.traj_camera_scale,
+        camera_stride=args.traj_camera_stride,
     )
 
     metrics = {"trajectory": traj_metrics}
@@ -275,7 +300,7 @@ def main() -> None:
             "chamfer": chamfer,
         }
 
-    metrics_path = pred_dir / args.metrics_name
+    metrics_path = report_dir / args.metrics_name
     with metrics_path.open("w", encoding="utf-8") as handle:
         json.dump(metrics, handle, indent=4)
 

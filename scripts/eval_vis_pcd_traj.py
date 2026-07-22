@@ -11,6 +11,9 @@ import glob
 from termcolor import colored
 from pykdtree.kdtree import KDTree as pyKDTree
 from matplotlib import pyplot as plt
+from matplotlib.collections import LineCollection
+from matplotlib.lines import Line2D
+from matplotlib.ticker import MaxNLocator
 
 
 camera_color_map_nuscenes = {
@@ -555,6 +558,230 @@ def _compute_metrics(gt_T: np.ndarray, pred_T: np.ndarray, rpe_delta: int = 1) -
     RRE_RMSE = float(np.sqrt(np.mean(np.array(rres)**2))) if rres else float('nan')
     return {"ATE_RMSE": ATE_RMSE, "RTE_RMSE": RTE_RMSE, "RRE_RMSE": RRE_RMSE}
 
+
+def _default_camera_scale(poses: np.ndarray) -> float:
+    centers = poses[:, :3, 3]
+    steps = np.linalg.norm(np.diff(centers, axis=0), axis=1)
+    positive_steps = steps[steps > 1e-6]
+    if positive_steps.size:
+        return max(0.1, 0.8 * float(np.median(positive_steps)))
+    extent = np.linalg.norm(np.ptp(centers, axis=0))
+    return max(0.05, 0.02 * float(extent))
+
+
+CAMERA_WIREFRAME_EDGES = (
+    (0, 1), (0, 2), (0, 3), (0, 4),
+    (1, 2), (2, 3), (3, 4), (4, 1),
+)
+
+
+def _camera_wireframe_world_points(pose: np.ndarray, scale: float) -> np.ndarray:
+    width = 0.55 * scale
+    height = 0.35 * scale
+    depth = scale
+    local_points = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [-width, -height, depth],
+            [width, -height, depth],
+            [width, height, depth],
+            [-width, height, depth],
+        ],
+        dtype=np.float64,
+    )
+    return local_points @ pose[:3, :3].T + pose[:3, 3]
+
+
+def _poses_in_anchor_frame(poses: np.ndarray, anchor_pose: np.ndarray) -> np.ndarray:
+    anchor_rotation = anchor_pose[:3, :3]
+    anchor_center = anchor_pose[:3, 3]
+    transformed = poses.copy()
+    transformed[:, :3, :3] = np.einsum(
+        "ij,njk->nik", anchor_rotation.T, poses[:, :3, :3]
+    )
+    transformed[:, :3, 3] = (poses[:, :3, 3] - anchor_center) @ anchor_rotation
+    return transformed
+
+
+def _cylinder_mesh_between(point_a, point_b, radius, color, resolution=8):
+    direction = np.asarray(point_b, dtype=np.float64) - np.asarray(point_a, dtype=np.float64)
+    length = float(np.linalg.norm(direction))
+    if length <= 1e-9:
+        return None
+    mesh = o3d.geometry.TriangleMesh.create_cylinder(
+        radius=float(radius),
+        height=length,
+        resolution=int(resolution),
+        split=1,
+    )
+    rotation, _ = R.align_vectors(
+        np.asarray([direction / length]),
+        np.asarray([[0.0, 0.0, 1.0]]),
+    )
+    mesh.rotate(rotation.as_matrix(), center=(0.0, 0.0, 0.0))
+    mesh.translate(0.5 * (np.asarray(point_a) + np.asarray(point_b)))
+    mesh.paint_uniform_color(np.asarray(color, dtype=np.float64))
+    return mesh
+
+
+def save_trajectory_camera_plot_3d(
+    gt_cam2world: np.ndarray,
+    pred_cam2world: np.ndarray,
+    output_path: str,
+    camera_scale: float = None,
+    camera_stride: int = 1,
+) -> None:
+    if gt_cam2world.shape != pred_cam2world.shape:
+        raise ValueError("GT and prediction pose arrays must have the same shape")
+    camera_stride = max(1, int(camera_stride))
+    scale = _default_camera_scale(gt_cam2world) if camera_scale is None else float(camera_scale)
+    if scale <= 0.0:
+        raise ValueError("camera_scale must be positive")
+
+    gt_plot = _poses_in_anchor_frame(gt_cam2world, gt_cam2world[0])
+    pred_plot = _poses_in_anchor_frame(pred_cam2world, gt_cam2world[0])
+
+    gt_color = "#285AE6"
+    pred_color = "#F59114"
+    fig = plt.figure(figsize=(11, 9))
+    ax = fig.add_subplot(111, projection="3d")
+
+    all_camera_points = []
+    for poses, color, label in (
+        (gt_plot, gt_color, "FRONT ground truth"),
+        (pred_plot, pred_color, "FRONT prediction"),
+    ):
+        centers = poses[:, :3, 3]
+        ax.plot(
+            centers[:, 0], centers[:, 1], centers[:, 2],
+            color=color, linewidth=2.2, label=label, zorder=2,
+        )
+        frame_indices = list(range(0, len(poses), camera_stride))
+        if frame_indices[-1] != len(poses) - 1:
+            frame_indices.append(len(poses) - 1)
+        for frame_idx in frame_indices:
+            points = _camera_wireframe_world_points(poses[frame_idx], scale)
+            all_camera_points.append(points)
+            for start, end in CAMERA_WIREFRAME_EDGES:
+                ax.plot(
+                    points[[start, end], 0],
+                    points[[start, end], 1],
+                    points[[start, end], 2],
+                    color=color,
+                    linewidth=1.0,
+                    alpha=0.9,
+                    zorder=3,
+                )
+    label_stride = max(camera_stride, max(1, len(gt_plot) // 8))
+    label_indices = list(range(0, len(gt_plot), label_stride))
+    if label_indices[-1] != len(gt_plot) - 1:
+        label_indices.append(len(gt_plot) - 1)
+    for frame_idx in label_indices:
+        center = gt_plot[frame_idx, :3, 3]
+        ax.text(center[0], center[1], center[2] + 0.25 * scale, str(frame_idx), color=gt_color, fontsize=8)
+
+    centers = np.concatenate(
+        (gt_plot[:, :3, 3], pred_plot[:, :3, 3]),
+        axis=0,
+    )
+    if all_camera_points:
+        plot_points = np.concatenate([centers] + all_camera_points, axis=0)
+    else:
+        plot_points = centers
+    mins = plot_points.min(axis=0)
+    maxs = plot_points.max(axis=0)
+    spans = np.maximum(maxs - mins, 1e-3)
+    margin = np.maximum(0.06 * spans, 0.5 * scale)
+    ax.set_xlim(mins[0] - margin[0], maxs[0] + margin[0])
+    ax.set_ylim(mins[1] - margin[1], maxs[1] + margin[1])
+    ax.set_zlim(mins[2] - margin[2], maxs[2] + margin[2])
+    max_span = float(np.max(spans))
+    ax.set_box_aspect(np.maximum(spans, 0.28 * max_span))
+    ax.view_init(elev=25, azim=-52)
+    ax.set_title("FRONT Camera Poses: Ground Truth vs Prediction")
+    ax.set_xlabel("X (first FRONT frame)")
+    ax.set_ylabel("Y (first FRONT frame)")
+    ax.set_zlabel("Z (first FRONT frame)")
+    ax.xaxis.set_major_locator(MaxNLocator(6))
+    ax.yaxis.set_major_locator(MaxNLocator(5))
+    ax.zaxis.set_major_locator(MaxNLocator(5))
+    ax.grid(True, alpha=0.4)
+    ax.legend(
+        handles=[
+            Line2D([0], [0], color=gt_color, linewidth=2.5, label="FRONT ground truth"),
+            Line2D([0], [0], color=pred_color, linewidth=2.5, label="FRONT prediction"),
+        ],
+        loc="upper right",
+    )
+    fig.tight_layout()
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    fig.savefig(output_path, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Saved 3D FRONT camera pose visualization to {output_path}")
+
+
+def write_trajectory_camera_ply(
+    gt_cam2world: np.ndarray,
+    pred_cam2world: np.ndarray,
+    output_path: str,
+    camera_scale: float = None,
+    camera_stride: int = 1,
+) -> None:
+    if gt_cam2world.shape != pred_cam2world.shape:
+        raise ValueError("GT and prediction pose arrays must have the same shape")
+    camera_stride = max(1, int(camera_stride))
+    scale = _default_camera_scale(gt_cam2world) if camera_scale is None else float(camera_scale)
+    if scale <= 0.0:
+        raise ValueError("camera_scale must be positive")
+
+    gt_color = (40 / 255.0, 90 / 255.0, 230 / 255.0)
+    pred_color = (245 / 255.0, 145 / 255.0, 20 / 255.0)
+    trajectory_radius = max(0.012, 0.018 * scale)
+    camera_radius = max(0.008, 0.012 * scale)
+    center_radius = max(0.012, 0.02 * scale)
+    mesh = o3d.geometry.TriangleMesh()
+    gt_poses = _poses_in_anchor_frame(gt_cam2world, gt_cam2world[0])
+    pred_poses = _poses_in_anchor_frame(pred_cam2world, gt_cam2world[0])
+
+    for poses, color in ((gt_poses, gt_color), (pred_poses, pred_color)):
+        centers = poses[:, :3, 3]
+        for frame_idx in range(len(centers) - 1):
+            segment = _cylinder_mesh_between(
+                centers[frame_idx], centers[frame_idx + 1], trajectory_radius, color
+            )
+            if segment is not None:
+                mesh += segment
+        for center in centers:
+            marker = o3d.geometry.TriangleMesh.create_sphere(radius=center_radius, resolution=8)
+            marker.translate(center)
+            marker.paint_uniform_color(color)
+            mesh += marker
+
+        frame_indices = list(range(0, len(poses), camera_stride))
+        if frame_indices[-1] != len(poses) - 1:
+            frame_indices.append(len(poses) - 1)
+        for frame_idx in frame_indices:
+            camera_points = _camera_wireframe_world_points(poses[frame_idx], scale)
+            for start, end in CAMERA_WIREFRAME_EDGES:
+                segment = _cylinder_mesh_between(
+                    camera_points[start], camera_points[end], camera_radius, color
+                )
+                if segment is not None:
+                    mesh += segment
+
+    output_dir = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(output_dir, exist_ok=True)
+    mesh.compute_vertex_normals()
+    if not o3d.io.write_triangle_mesh(
+        output_path,
+        mesh,
+        write_ascii=True,
+        write_vertex_colors=True,
+        write_vertex_normals=True,
+    ):
+        raise RuntimeError(f"Failed to write trajectory mesh to {output_path}")
+    print(f"Saved continuous 3D FRONT camera pose mesh to {output_path}")
+
 def align_pred_cam2world_to_gt(gt_cam2world: np.ndarray,
                                pred_cam2world: np.ndarray,
                                estimate_scale: bool = True,
@@ -562,7 +789,11 @@ def align_pred_cam2world_to_gt(gt_cam2world: np.ndarray,
                                visualize: bool = True,
                                rpe_delta: int = 1,
                                correct_heading: bool = True,
-                               save_plot_path: str = None):
+                               save_plot_path: str = None,
+                               save_ply_path: str = None,
+                               save_3d_plot_path: str = None,
+                               camera_scale: float = None,
+                               camera_stride: int = 1):
     """
     Steps:
       1) Perform Umeyama alignment on the camera center trajectories to obtain s_u, R_u, t_u, and apply to the entire pred trajectory;
@@ -667,12 +898,26 @@ def align_pred_cam2world_to_gt(gt_cam2world: np.ndarray,
         fig, (ax1, ax2) = plt.subplots(
             1,
             2,
-            figsize=(14, 6),
-            gridspec_kw={"width_ratios": [2.0, 1.0]},
+            figsize=(10, 4.8),
+            gridspec_kw={"width_ratios": [1.8, 1.0]},
         )
 
-        ax1.plot(gt_cam2world[:, 0, 3], gt_cam2world[:, 1, 3], label="GT", c="blue", linewidth=3)
-        ax1.plot(pred_after_sim3[:, 0, 3], pred_after_sim3[:, 1, 3], label="Pred aligned", c="orange", linestyle="--", linewidth=3)
+        gt_xy = gt_cam2world[:, :2, 3]
+        pred_xy = pred_after_sim3[:, :2, 3]
+        residual_segments = np.stack((gt_xy, pred_xy), axis=1)
+        residual_lines = LineCollection(
+            residual_segments,
+            colors="#64748b",
+            linewidths=0.55,
+            alpha=0.65,
+            label="Per-frame residual",
+            zorder=1,
+        )
+        ax1.add_collection(residual_lines)
+        ax1.plot(gt_xy[:, 0], gt_xy[:, 1], label="GT", c="blue", linewidth=1.2, zorder=2)
+        ax1.plot(pred_xy[:, 0], pred_xy[:, 1], label="Pred aligned", c="orange", linewidth=1.2, zorder=2)
+        ax1.scatter(gt_xy[:, 0], gt_xy[:, 1], c="blue", s=10, alpha=0.85, zorder=3)
+        ax1.scatter(pred_xy[:, 0], pred_xy[:, 1], c="orange", s=10, alpha=0.85, zorder=3)
         ax1.scatter(gt_cam2world[0, 0, 3], gt_cam2world[0, 1, 3], c="blue", marker="o", s=80, label="GT start")
         ax1.scatter(gt_cam2world[-1, 0, 3], gt_cam2world[-1, 1, 3], c="blue", marker="x", s=100, label="GT end")
         ax1.scatter(pred_after_sim3[0, 0, 3], pred_after_sim3[0, 1, 3], c="orange", marker="o", s=80, label="Pred start")
@@ -703,6 +948,23 @@ def align_pred_cam2world_to_gt(gt_cam2world: np.ndarray,
         else:
             plt.close(fig)
         # visualize_trajectories_o3d(Cw_gt, pred_aligned, stride=1)
+
+    if save_ply_path is not None:
+        write_trajectory_camera_ply(
+            gt_cam2world,
+            pred_after_sim3,
+            save_ply_path,
+            camera_scale=camera_scale,
+            camera_stride=camera_stride,
+        )
+    if save_3d_plot_path is not None:
+        save_trajectory_camera_plot_3d(
+            gt_cam2world,
+            pred_after_sim3,
+            save_3d_plot_path,
+            camera_scale=camera_scale,
+            camera_stride=camera_stride,
+        )
 
     if return_metrics:
         return R, t, s, pred_aligned, metrics
@@ -769,6 +1031,10 @@ if __name__ == "__main__":
     parser.add_argument("--eval_traj", action="store_true")
     parser.add_argument("--vis_eval_traj", action="store_true")
     parser.add_argument("--eval_traj_plot_path", default=None, help="Path to save GT-vs-pred trajectory visualization. Defaults to <pred>/eval_traj.png when --eval_traj is used.")
+    parser.add_argument("--eval_traj_ply_path", default=None, help="Path to save 3D GT-vs-pred camera trajectories. Defaults to <pred>/eval_traj.ply.")
+    parser.add_argument("--eval_traj_3d_plot_path", default=None, help="Optional path to save an additional 3D FRONT camera-pose plot.")
+    parser.add_argument("--traj_camera_scale", type=float, default=None)
+    parser.add_argument("--traj_camera_stride", type=int, default=1)
     parser.add_argument("--eval_pcd", action="store_true")
     parser.add_argument("--vis_eval_pcd", action="store_true")
     parser.add_argument("--max_error", type=float, default=10, help="Truncation for distances (meters) in metrics")
@@ -797,11 +1063,19 @@ if __name__ == "__main__":
             eval_traj_plot_path = args.eval_traj_plot_path
             if eval_traj_plot_path is None and args.eval_traj:
                 eval_traj_plot_path = join(args.pred, "eval_traj.png")
+            eval_traj_ply_path = args.eval_traj_ply_path
+            if eval_traj_ply_path is None and args.eval_traj:
+                eval_traj_ply_path = join(args.pred, "eval_traj.ply")
+            eval_traj_3d_plot_path = args.eval_traj_3d_plot_path
             R_a, t_a, s, pred_cam2world_ref, metrics = align_pred_cam2world_to_gt(
                 gt_cam2world_ref,
                 pred_cam2world_ref,
                 visualize=args.vis_eval_traj,
                 save_plot_path=eval_traj_plot_path,
+                save_ply_path=eval_traj_ply_path,
+                save_3d_plot_path=eval_traj_3d_plot_path,
+                camera_scale=args.traj_camera_scale,
+                camera_stride=args.traj_camera_stride,
             )
             metrics = {
                 "trajectory": metrics

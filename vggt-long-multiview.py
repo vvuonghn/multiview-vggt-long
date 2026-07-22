@@ -1335,7 +1335,18 @@ class VGGT_Long:
             save_path = os.path.join(self.output_dir, 'sim3_opt_result.png')
             plt.savefig(save_path, dpi=300, bbox_inches='tight')
             plt.close()
+        if self.loop_enable and bool(
+            self.config.get("Model", {}).get("rig_aware", {}).get("enable", False)
+        ):
+            print(
+                f"[RigAware] Starting from loop-optimized Sim3 and passing "
+                f"{len(self.loop_sim3_list)} detected loop edges to the joint optimizer."
+            )
 
+        sim3_only_transforms = [
+            (float(scale), np.asarray(rotation).copy(), np.asarray(translation).copy())
+            for scale, rotation, translation in accumulate_sim3_transforms(self.sim3_list)
+        ]
         rig_aware_result = optimize_rig_aware_from_runner(self, self.sim3_list)
 
         print('Apply alignment')
@@ -1343,6 +1354,11 @@ class VGGT_Long:
             self.sim3_list = rig_aware_result["absolute_sim3"][1:]
         else:
             self.sim3_list = accumulate_sim3_transforms(self.sim3_list)
+
+        self.materialize_alignment_variant(
+            os.path.join("_alignment_variants", "sim3"),
+            sim3_only_transforms,
+        )
 
         chunk_data_first = np.load(os.path.join(self.result_unaligned_dir, "chunk_0.npy"),
                                       allow_pickle=True).item()
@@ -1389,7 +1405,9 @@ class VGGT_Long:
 
         self.process_long_sequence()
 
-    def build_aligned_camera_poses(self):
+    def build_aligned_camera_poses(self, sim3_transforms=None):
+        if sim3_transforms is None:
+            sim3_transforms = self.sim3_list
         all_poses = [None] * len(self.img_list)
         all_intrinsics = [None] * len(self.img_list)
 
@@ -1404,7 +1422,7 @@ class VGGT_Long:
         for chunk_idx in range(1, len(self.all_camera_poses)):
             chunk_range, chunk_extrinsics = self.all_camera_poses[chunk_idx]
             _, chunk_intrinsics = self.all_camera_intrinsics[chunk_idx]
-            s, R, t = self.sim3_list[
+            s, R, t = sim3_transforms[
                 chunk_idx - 1]  # When call self.save_camera_poses(), all the sim3 are aligned to the first chunk.
 
             S = np.eye(4)
@@ -1430,6 +1448,44 @@ class VGGT_Long:
 
         return all_poses, all_intrinsics, traj_camera
 
+    def materialize_alignment_variant(self, variant_name, sim3_transforms):
+        """Save a complete reconstruction variant while raw chunk outputs still exist."""
+        variant_dir = os.path.join(self.output_dir, variant_name)
+        variant_pcd_dir = os.path.join(variant_dir, "pcd")
+        os.makedirs(variant_pcd_dir, exist_ok=True)
+
+        for chunk_idx in range(len(self.chunk_indices)):
+            chunk_data = np.load(
+                os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx}.npy"),
+                allow_pickle=True,
+            ).item()
+            if chunk_idx > 0:
+                scale, rotation, translation = sim3_transforms[chunk_idx - 1]
+                chunk_data["world_points"] = apply_sim3_direct(
+                    chunk_data["world_points"], scale, rotation, translation
+                )
+            self.save_chunk_pointcloud(chunk_data, chunk_idx, variant_pcd_dir)
+
+        combined_path = os.path.join(variant_pcd_dir, "combined_pcd.ply")
+        if os.path.exists(combined_path):
+            os.remove(combined_path)
+        merge_ply_files(variant_pcd_dir, combined_path)
+        for chunk_idx in range(len(self.chunk_indices)):
+            chunk_path = os.path.join(variant_pcd_dir, f"{chunk_idx}_pcd.ply")
+            if os.path.exists(chunk_path):
+                os.remove(chunk_path)
+
+        all_poses, all_intrinsics, traj_camera = self.build_aligned_camera_poses(
+            sim3_transforms=sim3_transforms
+        )
+        self.save_camera_poses(
+            all_poses,
+            all_intrinsics,
+            traj_camera,
+            output_dir=variant_dir,
+        )
+        print(f"Saved alignment variant '{variant_name}' to {variant_dir}")
+
     def save_aligned_pointclouds(self):
         for chunk_idx in range(len(self.chunk_indices)):
             chunk_data = np.load(
@@ -1438,7 +1494,7 @@ class VGGT_Long:
             ).item()
             self.save_chunk_pointcloud(chunk_data, chunk_idx, self.pcd_dir)
 
-    def save_camera_poses(self, all_poses, all_intrinsics, traj_camera):
+    def save_camera_poses(self, all_poses, all_intrinsics, traj_camera, output_dir=None):
         '''
         Save camera poses from all chunks to txt and ply files
         - txt file: Each line contains a 4x4 C2W matrix flattened into 16 numbers
@@ -1458,7 +1514,9 @@ class VGGT_Long:
         ]
         print("Saving all camera poses to txt file...")
 
-        all_poses_path = os.path.join(self.output_dir, 'camera_poses_all_views.txt')
+        output_dir = self.output_dir if output_dir is None else output_dir
+        os.makedirs(output_dir, exist_ok=True)
+        all_poses_path = os.path.join(output_dir, 'camera_poses_all_views.txt')
         with open(all_poses_path, 'w') as f:
             for pose in all_poses:
                 flat_pose = pose.flatten()
@@ -1466,7 +1524,7 @@ class VGGT_Long:
         print(f"All camera poses saved to {all_poses_path}")
 
         if all_intrinsics[0] is not None:
-            all_intrinsics_path = os.path.join(self.output_dir, 'intrinsic_all_views.txt')
+            all_intrinsics_path = os.path.join(output_dir, 'intrinsic_all_views.txt')
             with open(all_intrinsics_path, 'w') as f:
                 for intrinsic in all_intrinsics:
                     fx = intrinsic[0, 0]
@@ -1485,7 +1543,7 @@ class VGGT_Long:
         if any(pose is None for pose in traj_poses):
             raise RuntimeError(f"Missing aligned pose for trajectory camera '{traj_camera}'")
 
-        poses_path = os.path.join(self.output_dir, 'camera_poses.txt')
+        poses_path = os.path.join(output_dir, 'camera_poses.txt')
         with open(poses_path, 'w') as f:
             for pose in traj_poses:
                 flat_pose = pose.flatten()
@@ -1493,7 +1551,7 @@ class VGGT_Long:
         print(f"Trajectory poses for camera '{traj_camera}' saved to {poses_path}")
 
         if traj_intrinsics and traj_intrinsics[0] is not None:
-            intrinsics_path = os.path.join(self.output_dir, 'intrinsic.txt')
+            intrinsics_path = os.path.join(output_dir, 'intrinsic.txt')
             with open(intrinsics_path, 'w') as f:
                 for intrinsic in traj_intrinsics:
                     fx = intrinsic[0, 0]
@@ -1503,7 +1561,7 @@ class VGGT_Long:
                     f.write(f'{fx} {fy} {cx} {cy}\n')
             print(f"Trajectory intrinsics for camera '{traj_camera}' saved to {intrinsics_path}")
 
-        ply_path = os.path.join(self.output_dir, 'camera_poses.ply')
+        ply_path = os.path.join(output_dir, 'camera_poses.ply')
         with open(ply_path, 'w') as f:
             # Write PLY header
             f.write('ply\n')
