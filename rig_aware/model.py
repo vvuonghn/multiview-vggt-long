@@ -71,7 +71,8 @@ class RigAwareJointModel(torch.nn.Module):
             "obs_time",
             "obs_camera",
             "rig_rel_chunk",
-            "rig_rel_camera",
+            "rig_rel_camera_a",
+            "rig_rel_camera_b",
             "point_chunk_a",
             "point_chunk_b",
             "reproj_chunk",
@@ -84,10 +85,10 @@ class RigAwareJointModel(torch.nn.Module):
         for name in (
             "obs_rotation",
             "obs_center",
-            "rig_rel_ref_rotation",
-            "rig_rel_ref_center",
-            "rig_rel_cam_rotation",
-            "rig_rel_cam_center",
+            "rig_rel_rotation_a",
+            "rig_rel_center_a",
+            "rig_rel_rotation_b",
+            "rig_rel_center_b",
             "point_a",
             "point_b",
             "point_weight",
@@ -160,39 +161,6 @@ class RigAwareJointModel(torch.nn.Module):
             "rig_rotation_rmse": torch.sqrt(rot_sq.mean().clamp_min(0.0)),
         }
 
-    def front_anchor_loss(self):
-        mask = self.obs_camera == self.ref_camera_idx
-        if not torch.any(mask):
-            zero = torch.zeros((), dtype=self.dtype, device=self.device)
-            return {
-                "front_position": zero,
-                "front_rotation": zero,
-                "front_position_rmse": zero,
-                "front_rotation_rmse": zero,
-            }
-
-        log_scale, chunk_rotation, chunk_translation = self.sim3()
-        body_rotation, body_center, _, _ = self.rig()
-        chunk = self.obs_chunk[mask]
-        time = self.obs_time[mask]
-        cr = chunk_rotation[chunk]
-        pred_rotation = cr @ self.obs_rotation[mask]
-        pred_center = (
-            torch.exp(log_scale[chunk])[:, None]
-            * torch.einsum("nij,nj->ni", cr, self.obs_center[mask])
-            + chunk_translation[chunk]
-        )
-
-        pos_sq = torch.sum((pred_center - body_center[time]) ** 2, dim=-1)
-        rot_res = so3_log(body_rotation[time].transpose(-1, -2) @ pred_rotation)
-        rot_sq = torch.sum(rot_res ** 2, dim=-1)
-        return {
-            "front_position": self.robust_mean(pos_sq, float(self.cfg["sigma_front_position"])),
-            "front_rotation": self.robust_mean(rot_sq, float(self.cfg["sigma_front_rotation"])),
-            "front_position_rmse": torch.sqrt(pos_sq.mean().clamp_min(0.0)),
-            "front_rotation_rmse": torch.sqrt(rot_sq.mean().clamp_min(0.0)),
-        }
-
     def relative_rig_loss(self):
         if self.rig_rel_chunk.numel() == 0:
             zero = torch.zeros((), dtype=self.dtype, device=self.device)
@@ -205,14 +173,23 @@ class RigAwareJointModel(torch.nn.Module):
 
         log_scale, _, _ = self.sim3()
         _, _, extrinsic_rotation, extrinsic_translation = self.rig()
-        observed_rotation = self.rig_rel_ref_rotation.transpose(-1, -2) @ self.rig_rel_cam_rotation
-        local_delta = self.rig_rel_cam_center - self.rig_rel_ref_center
+        observed_rotation = self.rig_rel_rotation_a.transpose(-1, -2) @ self.rig_rel_rotation_b
+        local_delta = self.rig_rel_center_b - self.rig_rel_center_a
         observed_translation = (
             torch.exp(log_scale[self.rig_rel_chunk])[:, None]
-            * torch.einsum("nij,nj->ni", self.rig_rel_ref_rotation.transpose(-1, -2), local_delta)
+            * torch.einsum("nij,nj->ni", self.rig_rel_rotation_a.transpose(-1, -2), local_delta)
         )
-        target_rotation = extrinsic_rotation[self.rig_rel_camera]
-        target_translation = extrinsic_translation[self.rig_rel_camera]
+
+        rotation_a = extrinsic_rotation[self.rig_rel_camera_a]
+        rotation_b = extrinsic_rotation[self.rig_rel_camera_b]
+        translation_a = extrinsic_translation[self.rig_rel_camera_a]
+        translation_b = extrinsic_translation[self.rig_rel_camera_b]
+        target_rotation = rotation_a.transpose(-1, -2) @ rotation_b
+        target_translation = torch.einsum(
+            "nij,nj->ni",
+            rotation_a.transpose(-1, -2),
+            translation_b - translation_a,
+        )
 
         pos_sq = torch.sum((observed_translation - target_translation) ** 2, dim=-1)
         rot_res = so3_log(target_rotation.transpose(-1, -2) @ observed_rotation)
@@ -360,7 +337,6 @@ class RigAwareJointModel(torch.nn.Module):
     def forward(self):
         losses = {}
         losses.update(self.rig_loss())
-        losses.update(self.front_anchor_loss())
         losses.update(self.relative_rig_loss())
         losses.update(self.point_loss())
         losses.update(self.reprojection_loss())
@@ -369,8 +345,6 @@ class RigAwareJointModel(torch.nn.Module):
         total = (
             float(self.cfg["lambda_rig_position"]) * losses["rig_position"]
             + float(self.cfg["lambda_rig_rotation"]) * losses["rig_rotation"]
-            + float(self.cfg["lambda_front_position"]) * losses["front_position"]
-            + float(self.cfg["lambda_front_rotation"]) * losses["front_rotation"]
             + float(self.cfg["lambda_relative_position"]) * losses["rig_relative_position"]
             + float(self.cfg["lambda_relative_rotation"]) * losses["rig_relative_rotation"]
             + float(self.cfg["lambda_point"]) * losses["point"]

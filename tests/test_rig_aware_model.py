@@ -25,11 +25,12 @@ def _make_data(chunk_count=1):
         obs_rotation=np.stack([identity, identity]),
         obs_center=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
         rig_rel_chunk=np.array([0], dtype=np.int64),
-        rig_rel_camera=np.array([1], dtype=np.int64),
-        rig_rel_ref_rotation=identity[None],
-        rig_rel_ref_center=np.array([[0.0, 0.0, 0.0]]),
-        rig_rel_cam_rotation=identity[None],
-        rig_rel_cam_center=np.array([[1.0, 0.0, 0.0]]),
+        rig_rel_camera_a=np.array([0], dtype=np.int64),
+        rig_rel_camera_b=np.array([1], dtype=np.int64),
+        rig_rel_rotation_a=identity[None],
+        rig_rel_center_a=np.array([[0.0, 0.0, 0.0]]),
+        rig_rel_rotation_b=identity[None],
+        rig_rel_center_b=np.array([[1.0, 0.0, 0.0]]),
         point_chunk_a=_empty(0, np.int64),
         point_chunk_b=_empty(0, np.int64),
         point_a=_empty((0, 3)),
@@ -63,14 +64,11 @@ def _make_model(data):
 
 
 class RigAwareModelTest(unittest.TestCase):
-    def test_front_anchor_and_relative_rig_are_zero_for_consistent_rig(self):
+    def test_relative_rig_is_zero_for_consistent_rig(self):
         model = _make_model(_make_data())
 
-        front = model.front_anchor_loss()
         relative = model.relative_rig_loss()
 
-        self.assertLess(front["front_position_rmse"].item(), 1e-10)
-        self.assertLess(front["front_rotation_rmse"].item(), 1e-10)
         self.assertLess(relative["rig_relative_position_rmse"].item(), 1e-10)
         self.assertLess(relative["rig_relative_rotation_rmse"].item(), 1e-10)
 

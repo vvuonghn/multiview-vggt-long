@@ -183,8 +183,6 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
                     f"total={row['total']:.6g} "
                     f"rig_pos_rmse={row['rig_position_rmse']:.6g} "
                     f"rig_rot_rmse={row['rig_rotation_rmse']:.6g} "
-                    f"front_pos_rmse={row['front_position_rmse']:.6g} "
-                    f"front_rot_rmse={row['front_rotation_rmse']:.6g} "
                     f"relative_pos_rmse={row['rig_relative_position_rmse']:.6g} "
                     f"relative_rot_rmse={row['rig_relative_rotation_rmse']:.6g} "
                     f"point_rmse={row['point_rmse']:.6g} "

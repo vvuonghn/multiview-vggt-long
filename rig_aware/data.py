@@ -19,11 +19,12 @@ class RigAwareData:
     obs_rotation: np.ndarray
     obs_center: np.ndarray
     rig_rel_chunk: np.ndarray
-    rig_rel_camera: np.ndarray
-    rig_rel_ref_rotation: np.ndarray
-    rig_rel_ref_center: np.ndarray
-    rig_rel_cam_rotation: np.ndarray
-    rig_rel_cam_center: np.ndarray
+    rig_rel_camera_a: np.ndarray
+    rig_rel_camera_b: np.ndarray
+    rig_rel_rotation_a: np.ndarray
+    rig_rel_center_a: np.ndarray
+    rig_rel_rotation_b: np.ndarray
+    rig_rel_center_b: np.ndarray
     point_chunk_a: np.ndarray
     point_chunk_b: np.ndarray
     point_a: np.ndarray
@@ -80,21 +81,33 @@ def _absolute_sim3_from_sequential(sequential, chunk_count):
     return absolute
 
 
-def _build_relative_rig_edges(observations, reference_camera_idx):
-    by_key = {
-        (obs["chunk_idx"], obs["time_idx"], obs["camera_idx"]): obs
-        for obs in observations
-    }
-    edges = []
+def _build_relative_rig_edges(observations, reference_camera_idx=None):
+    """Build one undirected edge for every available camera pair.
+
+    ``reference_camera_idx`` is retained for call-site compatibility, but the
+    complete graph no longer treats the reference camera specially.
+    """
+    by_frame = {}
     for obs in observations:
-        if obs["camera_idx"] == reference_camera_idx:
-            continue
-        ref = by_key.get((obs["chunk_idx"], obs["time_idx"], reference_camera_idx))
-        if ref is not None:
-            edges.append((ref, obs))
+        key = (obs["chunk_idx"], obs["time_idx"])
+        by_frame.setdefault(key, {})[obs["camera_idx"]] = obs
+
+    edges = []
+    for key in sorted(by_frame):
+        observations_by_camera = by_frame[key]
+        camera_indices = sorted(observations_by_camera)
+        for pos_a, camera_a in enumerate(camera_indices):
+            for camera_b in camera_indices[pos_a + 1 :]:
+                edges.append(
+                    (
+                        observations_by_camera[camera_a],
+                        observations_by_camera[camera_b],
+                    )
+                )
 
     if not edges:
         return (
+            np.empty(0, dtype=np.int64),
             np.empty(0, dtype=np.int64),
             np.empty(0, dtype=np.int64),
             np.empty((0, 3, 3), dtype=np.float64),
@@ -104,12 +117,13 @@ def _build_relative_rig_edges(observations, reference_camera_idx):
         )
 
     return (
-        np.asarray([ref["chunk_idx"] for ref, _ in edges], dtype=np.int64),
-        np.asarray([cam["camera_idx"] for _, cam in edges], dtype=np.int64),
-        np.stack([ref["rotation"] for ref, _ in edges], axis=0),
-        np.stack([ref["center"] for ref, _ in edges], axis=0),
-        np.stack([cam["rotation"] for _, cam in edges], axis=0),
-        np.stack([cam["center"] for _, cam in edges], axis=0),
+        np.asarray([camera_a["chunk_idx"] for camera_a, _ in edges], dtype=np.int64),
+        np.asarray([camera_a["camera_idx"] for camera_a, _ in edges], dtype=np.int64),
+        np.asarray([camera_b["camera_idx"] for _, camera_b in edges], dtype=np.int64),
+        np.stack([camera_a["rotation"] for camera_a, _ in edges], axis=0),
+        np.stack([camera_a["center"] for camera_a, _ in edges], axis=0),
+        np.stack([camera_b["rotation"] for _, camera_b in edges], axis=0),
+        np.stack([camera_b["center"] for _, camera_b in edges], axis=0),
     )
 
 
@@ -300,7 +314,7 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
         body_rs.append(_rotation_average(cand_r))
         body_cs.append(np.median(np.stack(cand_c, axis=0), axis=0) if cand_c else np.zeros(3, dtype=np.float64))
 
-    relative_rig = _build_relative_rig_edges(observations, ref_idx)
+    relative_rig = _build_relative_rig_edges(observations)
 
     edge_parts = []
     alignment_count = int(getattr(runner, "chunk_alignment", runner.overlap))
@@ -380,11 +394,12 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
         obs_rotation=np.stack([o["rotation"] for o in observations], axis=0),
         obs_center=np.stack([o["center"] for o in observations], axis=0),
         rig_rel_chunk=relative_rig[0],
-        rig_rel_camera=relative_rig[1],
-        rig_rel_ref_rotation=relative_rig[2],
-        rig_rel_ref_center=relative_rig[3],
-        rig_rel_cam_rotation=relative_rig[4],
-        rig_rel_cam_center=relative_rig[5],
+        rig_rel_camera_a=relative_rig[1],
+        rig_rel_camera_b=relative_rig[2],
+        rig_rel_rotation_a=relative_rig[3],
+        rig_rel_center_a=relative_rig[4],
+        rig_rel_rotation_b=relative_rig[5],
+        rig_rel_center_b=relative_rig[6],
         point_chunk_a=point_chunk_a,
         point_chunk_b=point_chunk_b,
         point_a=point_a,

@@ -59,8 +59,6 @@ Model:
     robust_loss: "cauchy"
     lambda_rig_position: 0.5
     lambda_rig_rotation: 0.5
-    lambda_front_position: 2.0
-    lambda_front_rotation: 2.0
     lambda_relative_position: 1.0
     lambda_relative_rotation: 1.0
     lambda_point: 1.0
@@ -70,8 +68,6 @@ Model:
     lambda_extrinsic_rotation_prior: 0.1
     sigma_position: 1.0
     sigma_rotation: 0.05
-    sigma_front_position: 1.0
-    sigma_front_rotation: 0.05
     sigma_relative_position: 0.25
     sigma_relative_rotation: 0.05
     sigma_point: 1.0
