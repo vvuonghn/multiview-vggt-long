@@ -303,15 +303,23 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
     relative_rig = _build_relative_rig_edges(observations, ref_idx)
 
     edge_parts = []
-    alignment_count = int(getattr(runner, "chunk_alignment", runner.overlap))
+    nominal_alignment_count = int(getattr(runner, "chunk_alignment", runner.overlap))
     for chunk_idx in range(chunk_count - 1):
+        range_a = runner.chunk_indices[chunk_idx]
+        range_b = runner.chunk_indices[chunk_idx + 1]
+        actual_overlap = int(range_a[1] - range_b[0])
+        if actual_overlap <= 0:
+            raise ValueError(
+                f"Chunks {chunk_idx} and {chunk_idx + 1} must overlap for point constraints"
+            )
+        alignment_count = min(nominal_alignment_count, actual_overlap)
         part = _sample_point_edges(
             chunks[chunk_idx],
             chunks[chunk_idx + 1],
-            runner.chunk_indices[chunk_idx],
-            runner.chunk_indices[chunk_idx + 1],
+            range_a,
+            range_b,
             alignment_count,
-            runner.overlap,
+            actual_overlap,
             int(cfg["point_edges_per_pair"]),
             int(cfg["seed"]) + chunk_idx,
         )

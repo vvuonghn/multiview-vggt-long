@@ -37,6 +37,17 @@ import numpy as np
 
 from loop_utils.sim3loop import Sim3LoopOptimizer
 from loop_utils.sim3utils import *
+from utils.chunking import (
+    build_bounded_turn_aware_windows,
+    load_chunk_plan,
+    load_motion_states,
+    save_chunk_plan,
+)
+from utils.motion import (
+    estimate_sequence_motion,
+    get_config_from_mapping as get_image_motion_config,
+    save_csv as save_image_motion_csv,
+)
 from rig_aware.optimizer import optimize_rig_aware_from_runner
 from datetime import datetime
 
@@ -226,7 +237,10 @@ def _preprocess_pad_to_largest_valid_masks(image_paths, final_hw, canvas_size=No
 
 def _default_sky_mask_path(image_path):
     path = Path(image_path)
-    scene_dir = path.parents[2]
+    # KITTI layout: <sequences>/<scene>/<camera>/<frame>.png.  Keep generated
+    # masks inside the scene; frame names repeat across scenes and therefore
+    # cannot safely share a cache at <sequences>/sky_masks.
+    scene_dir = path.parents[1]
     camera_name = path.parent.name
     return scene_dir / "sky_masks" / camera_name / f"{path.stem}.png"
 
@@ -234,7 +248,7 @@ def _default_sky_mask_path(image_path):
 def _find_sky_mask_path(image_path):
     path = Path(image_path)
     try:
-        scene_dir = path.parents[2]
+        scene_dir = path.parents[1]
         camera_name = path.parent.name
     except IndexError:
         return None
@@ -349,7 +363,7 @@ class LongSeqResult:
         self.all_camera_intrinsics = [] 
 
 class VGGT_Long:
-    def __init__(self, image_dir, save_dir, config, camera_order=None, loop_camera="FRONT", traj_camera="FRONT", use_sky_mask=True):
+    def __init__(self, image_dir, save_dir, config, camera_order=None, loop_camera="FRONT", traj_camera="FRONT", use_sky_mask=True, precomputed_loop_closures=None, precomputed_motion_profile=None, precomputed_chunk_plan=None):
         self.config = config
 
         self.chunk_size = self.config['Model']['chunk_size']
@@ -374,6 +388,9 @@ class VGGT_Long:
         self.img_meta = []
         self.is_multiview = False
         self.active_camera_order = []
+        self.motion_profile = None
+        self.motion_core_chunks = None
+        self.motion_inference_ranges = None
         configured_camera_order = (
             camera_order
             if camera_order is not None
@@ -422,10 +439,13 @@ class VGGT_Long:
         self.loop_sim3_list = [] # [(chunk_idx_a, chunk_idx_b, s [1,], R [3,3], T [3,]), ...]
 
         self.loop_predict_list = []
+        self.precomputed_loop_closures = precomputed_loop_closures
+        self.precomputed_motion_profile = precomputed_motion_profile
+        self.precomputed_chunk_plan = precomputed_chunk_plan
 
         self.loop_enable = self.config['Model']['loop_enable']
 
-        if self.loop_enable:
+        if self.loop_enable and self.precomputed_loop_closures is None:
             if self.useDBoW:
                 self.retrieval = RetrievalDBOW(config=self.config)
             else:
@@ -485,9 +505,10 @@ class VGGT_Long:
     def load_image_list(self):
         flat_images = _image_files_in_dir(self.img_dir)
         if flat_images:
-            raise ValueError(
-                "[MULTIVIEW ERROR] vggt-long-multiview.py expects a parent image_dir "
-                "containing one subdirectory per camera, not a flat image folder."
+            print(
+                f"[MULTIVIEW] Ignoring {len(flat_images)} image file(s) directly under "
+                f"{self.img_dir}; camera inputs are loaded only from configured "
+                "subdirectories."
             )
 
         camera_to_images = {}
@@ -545,6 +566,142 @@ class VGGT_Long:
             print(f"Skipped {skipped_count} images without a complete timestamp across selected cameras")
         self.apply_multiview_chunk_settings()
 
+    def _motion_camera_paths(self, camera_name):
+        resolved_camera = self._resolve_active_camera(camera_name)
+        if resolved_camera is None:
+            raise ValueError(
+                f"[MotionAware] camera '{camera_name}' is not present in "
+                f"{self.active_camera_order}"
+            )
+        paths = [
+            path
+            for path, meta in zip(self.img_list, self.img_meta)
+            if meta["camera"] == resolved_camera
+        ]
+        stems = [
+            meta["stem"]
+            for meta in self.img_meta
+            if meta["camera"] == resolved_camera
+        ]
+        return resolved_camera, paths, stems
+
+    def prepare_motion_aware_chunks(self):
+        motion_cfg = self.config.get("Model", {}).get("motion_aware", {})
+        if not bool(motion_cfg.get("enable", False)):
+            return
+        if (
+            self.precomputed_chunk_plan is not None
+            and self.precomputed_motion_profile is None
+        ):
+            raise ValueError(
+                "[MotionAware] --chunk_plan requires --motion_profile so the "
+                "saved plan and motion decisions have one source"
+            )
+        if not self.is_multiview:
+            raise ValueError("[MotionAware] this runner requires synchronized camera bundles")
+        if bool(motion_cfg.get("prune_static", False)):
+            raise ValueError(
+                "[MotionAware] static pruning is intentionally disabled in this ablation"
+            )
+
+        motion_camera = motion_cfg.get("camera") or self.loop_camera
+        resolved_camera, image_paths, stems = self._motion_camera_paths(motion_camera)
+        motion_result = None
+        if self.precomputed_motion_profile is not None:
+            motion_source = Path(self.precomputed_motion_profile).expanduser().resolve()
+            motion_states = load_motion_states(motion_source)
+            if len(motion_states) != len(image_paths):
+                raise ValueError(
+                    f"[MotionAware] motion/image count mismatch: "
+                    f"{len(motion_states)} vs {len(image_paths)}"
+                )
+            motion_destination = Path(self.output_dir) / "motion_profile.csv"
+            if motion_source != motion_destination.resolve():
+                shutil.copy2(motion_source, motion_destination)
+            print(
+                f"[MotionAware] loaded {len(motion_states)} states from the "
+                f"single motion source: {motion_source}"
+            )
+        else:
+            print(
+                f"[MotionAware] estimating image-only R/T trajectory from "
+                f"camera '{resolved_camera}' over {len(image_paths)} timestamps"
+            )
+            motion_result = estimate_sequence_motion(
+                [Path(path) for path in image_paths],
+                get_image_motion_config(motion_cfg),
+            )
+            motion_states = motion_result.states
+            save_image_motion_csv(
+                Path(self.output_dir) / "motion_profile.csv",
+                motion_result.pair_motions,
+                motion_result.states,
+                motion_result.centers,
+                motion_result.visual_steps,
+                motion_result.interior_angles,
+                motion_result.stop_spreads,
+                motion_result.stop_path_lengths,
+            )
+
+        num_cameras = len(self.active_camera_order)
+        max_timesteps = int(motion_cfg.get("max_window_timesteps", 50))
+        linear_timesteps = int(motion_cfg.get("linear_window_timesteps", 40))
+        turn_timesteps = int(motion_cfg.get("turn_window_timesteps", 50))
+        min_overlap_timesteps = int(
+            motion_cfg.get(
+                "min_overlap_timesteps",
+                self.chunk_alignment // num_cameras,
+            )
+        )
+        max_overlap_timesteps = int(
+            motion_cfg.get("max_overlap_timesteps", 25)
+        )
+        turn_merge_gap_timesteps = int(
+            motion_cfg.get("turn_merge_gap_timesteps", 20)
+        )
+        alignment_timesteps = self.chunk_alignment // num_cameras
+        if min_overlap_timesteps < alignment_timesteps:
+            raise ValueError(
+                f"[MotionAware] min_overlap_timesteps ({min_overlap_timesteps}) must be "
+                f">= chunk_alignment_timesteps ({alignment_timesteps})"
+            )
+        if self.precomputed_chunk_plan is not None:
+            plan_source = Path(self.precomputed_chunk_plan).expanduser().resolve()
+            core_chunks = load_chunk_plan(plan_source, len(image_paths))
+            print(f"[MotionAware] loaded fixed chunk plan: {plan_source}")
+        else:
+            core_chunks = build_bounded_turn_aware_windows(
+                motion_states,
+                linear_size=linear_timesteps,
+                turn_size=turn_timesteps,
+                max_size=max_timesteps,
+                min_overlap=min_overlap_timesteps,
+                max_overlap=max_overlap_timesteps,
+                turn_merge_gap=turn_merge_gap_timesteps,
+            )
+        inference_ranges = [
+            (chunk["start"], chunk["end"]) for chunk in core_chunks
+        ]
+        if self.chunk_batch_size != 1:
+            print(
+                f"[MotionAware] forcing chunk_batch_size=1 (was {self.chunk_batch_size}) "
+                "for variable-length windows and lower peak GPU memory"
+            )
+            self.chunk_batch_size = 1
+
+        self.motion_profile = motion_result if motion_result is not None else motion_states
+        self.motion_core_chunks = core_chunks
+        self.motion_inference_ranges = inference_ranges
+        save_chunk_plan(
+            Path(self.output_dir) / "turn_chunk_plan.csv",
+            core_chunks,
+        )
+        print(
+            f"[MotionAware] planned {len(core_chunks)} bounded windows; "
+            f"max={max(chunk['size'] for chunk in core_chunks)} timestamps; all "
+            f"{len(image_paths)} timestamps are retained"
+        )
+
     def save_multiview_frame_manifest(self):
         if not self.is_multiview or self.chunk_indices is None:
             return
@@ -581,7 +738,7 @@ class VGGT_Long:
         with open(manifest_path, "w") as f:
             f.write(f"camera_order: {','.join(self.active_camera_order)}\n")
             f.write(f"chunk_size_images: {self.chunk_size}\n")
-            f.write(f"overlap_images: {self.overlap}\n")
+            f.write(f"nominal_overlap_images: {self.overlap}\n")
             f.write(f"chunk_alignment_images: {self.chunk_alignment}\n")
             f.write(f"num_cameras: {len(self.active_camera_order)}\n\n")
             for chunk_idx, (start_idx, end_idx) in enumerate(self.chunk_indices):
@@ -600,13 +757,18 @@ class VGGT_Long:
                 )
                 if chunk_idx > 0:
                     prev_start, prev_end = self.chunk_indices[chunk_idx - 1]
-                    prev_overlap = self.img_meta[prev_end - self.overlap:prev_end]
-                    curr_overlap = self.img_meta[start_idx:start_idx + self.overlap]
+                    actual_overlap = prev_end - start_idx
+                    if actual_overlap <= 0:
+                        raise ValueError(
+                            f"Chunks {chunk_idx - 1} and {chunk_idx} do not overlap"
+                        )
+                    prev_overlap = self.img_meta[prev_end - actual_overlap:prev_end]
+                    curr_overlap = self.img_meta[start_idx:start_idx + actual_overlap]
                     overlap_ok = prev_overlap == curr_overlap
                     first_overlap = curr_overlap[0]
                     last_overlap = curr_overlap[-1]
                     f.write(
-                        f"  overlap_with_prev: {overlap_ok} "
+                        f"  overlap_with_prev: {overlap_ok} images={actual_overlap} "
                         f"time_idx=[{first_overlap['time_idx']},{last_overlap['time_idx']}] "
                         f"stem=[{first_overlap['stem']},{last_overlap['stem']}]\n"
                     )
@@ -668,7 +830,7 @@ class VGGT_Long:
         self.loop_detection_dir = loop_dir
         return loop_dir
 
-    def _build_overlap_alignment_inputs(self, chunk_data1, chunk_data2):
+    def _build_overlap_alignment_inputs(self, chunk_data1, chunk_data2, overlap):
         if self.is_multiview:
             num_cameras = len(self.active_camera_order)
             if self.chunk_size % num_cameras != 0:
@@ -676,9 +838,9 @@ class VGGT_Long:
                     f"[MULTIVIEW ERROR] chunk_size={self.chunk_size} must be divisible by "
                     f"num_cameras={num_cameras}"
                 )
-            if self.overlap % num_cameras != 0:
+            if overlap % num_cameras != 0:
                 raise ValueError(
-                    f"[MULTIVIEW ERROR] overlap={self.overlap} must be divisible by "
+                    f"[MULTIVIEW ERROR] overlap={overlap} must be divisible by "
                     f"num_cameras={num_cameras}"
                 )
             if self.chunk_alignment % num_cameras != 0:
@@ -687,17 +849,17 @@ class VGGT_Long:
                     f"num_cameras={num_cameras}"
                 )
             print(
-                f"  flattened multiview overlap: {self.overlap // num_cameras} timestamps x "
-                f"{num_cameras} cameras = {self.overlap} frame point maps"
+                f"  actual multiview overlap: {overlap // num_cameras} timestamps x "
+                f"{num_cameras} cameras = {overlap} frame point maps"
             )
             print(
                 f"  using alignment window: {self.chunk_alignment // num_cameras} timestamps x "
                 f"{num_cameras} cameras = {self.chunk_alignment} frame point maps"
             )
 
-        alignment_count = self.chunk_alignment
-        chunk2_alignment_start = self.overlap - alignment_count
-        chunk2_alignment_end = self.overlap
+        alignment_count = min(self.chunk_alignment, overlap)
+        chunk2_alignment_start = overlap - alignment_count
+        chunk2_alignment_end = overlap
         point_map1 = chunk_data1['world_points'][-alignment_count:]
         point_map2 = chunk_data2['world_points'][chunk2_alignment_start:chunk2_alignment_end]
         conf1 = chunk_data1['world_points_conf'][-alignment_count:]
@@ -792,10 +954,10 @@ class VGGT_Long:
         depth_conf = depth_conf.astype(np.float32, copy=False) * valid_depth.astype(np.float32)
         return depth_points, depth_conf
 
-    def _build_overlap_depth_constraints(self, chunk_data1, chunk_data2):
-        alignment_count = self.chunk_alignment
-        chunk2_alignment_start = self.overlap - alignment_count
-        chunk2_alignment_end = self.overlap
+    def _build_overlap_depth_constraints(self, chunk_data1, chunk_data2, overlap):
+        alignment_count = min(self.chunk_alignment, overlap)
+        chunk2_alignment_start = overlap - alignment_count
+        chunk2_alignment_end = overlap
         depth_points1, depth_conf1 = self._build_depth_constraints(
             chunk_data1,
             len(chunk_data1["world_points"]) - alignment_count,
@@ -945,16 +1107,16 @@ class VGGT_Long:
         )
         return selected
 
-    def _build_overlap_pose_constraints(self, chunk_data1, chunk_data2):
+    def _build_overlap_pose_constraints(self, chunk_data1, chunk_data2, overlap):
         _, constraint_weights = get_sim3_constraint_config(self.config)
         if constraint_weights["camera_pose"] <= 0.0:
             return None, None, None
         if "extrinsic" not in chunk_data1 or "extrinsic" not in chunk_data2:
             return None, None, None
 
-        alignment_count = self.chunk_alignment
-        chunk2_alignment_start = self.overlap - alignment_count
-        chunk2_alignment_end = self.overlap
+        alignment_count = min(self.chunk_alignment, overlap)
+        chunk2_alignment_start = overlap - alignment_count
+        chunk2_alignment_end = overlap
         extrinsics1 = np.asarray(
             chunk_data1["extrinsic"][-alignment_count:]
         )
@@ -990,7 +1152,38 @@ class VGGT_Long:
                 f"with {len(loop_image_paths)} images"
             )
 
-        if self.useDBoW: # DBoW2
+        if self.precomputed_loop_closures is not None:
+            source = Path(self.precomputed_loop_closures).expanduser().resolve()
+            if not source.is_file():
+                raise FileNotFoundError(f"Precomputed loop file not found: {source}")
+            timestep_pairs = []
+            with source.open(encoding="utf-8") as handle:
+                for line_number, raw_line in enumerate(handle, start=1):
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    fields = [field.strip() for field in line.split(",")]
+                    if len(fields) < 2:
+                        raise ValueError(
+                            f"Invalid precomputed loop at {source}:{line_number}: {line}"
+                        )
+                    first, second = int(fields[0]), int(fields[1])
+                    if not (0 <= first < len(loop_index_to_global)) or not (
+                        0 <= second < len(loop_index_to_global)
+                    ):
+                        raise IndexError(
+                            f"Loop ({first}, {second}) outside 0..{len(loop_index_to_global)-1}"
+                        )
+                    timestep_pairs.append((first, second))
+            self.loop_list = [
+                (loop_index_to_global[first], loop_index_to_global[second])
+                for first, second in timestep_pairs
+            ]
+            shutil.copy2(source, os.path.join(self.output_dir, "loop_closures.txt"))
+            print(
+                f"Loaded {len(self.loop_list)} precomputed loop closures from {source}"
+            )
+        elif self.useDBoW: # DBoW2
             for frame_id, img_path in tqdm(enumerate(loop_image_paths)):
                 image_ori = np.array(Image.open(img_path))
                 if len(image_ori.shape) == 2:
@@ -1220,7 +1413,14 @@ class VGGT_Long:
     def process_long_sequence(self):
         if self.overlap >= self.chunk_size:
             raise ValueError(f"[SETTING ERROR] Overlap ({self.overlap}) must be less than chunk size ({self.chunk_size})")
-        if len(self.img_list) <= self.chunk_size:
+        if self.motion_inference_ranges is not None:
+            num_cameras = len(self.active_camera_order)
+            self.chunk_indices = [
+                (start * num_cameras, end * num_cameras)
+                for start, end in self.motion_inference_ranges
+            ]
+            num_chunks = len(self.chunk_indices)
+        elif len(self.img_list) <= self.chunk_size:
             num_chunks = 1
             self.chunk_indices = [(0, len(self.img_list))]
         else:
@@ -1253,8 +1453,24 @@ class VGGT_Long:
 
                 self.loop_predict_list.append((item, single_chunk_predictions))
                 print(item)
-        print(
-            f"Processing {len(self.img_list)} images in {num_chunks} chunks of size {self.chunk_size} with {self.overlap} overlap")
+        if self.motion_inference_ranges is not None:
+            chunk_sizes = [end - start for start, end in self.motion_inference_ranges]
+            overlaps = [
+                previous[1] - current[0]
+                for previous, current in zip(
+                    self.motion_inference_ranges,
+                    self.motion_inference_ranges[1:],
+                )
+            ]
+            print(
+                f"Processing {len(self.img_list)} images in {num_chunks} turn-aware chunks; "
+                f"timestamp sizes={chunk_sizes}, overlaps={overlaps}"
+            )
+        else:
+            print(
+                f"Processing {len(self.img_list)} images in {num_chunks} chunks of size "
+                f"{self.chunk_size} with {self.overlap} overlap"
+            )
 
         del self.model # Save GPU Memory
         torch.cuda.empty_cache()
@@ -1264,19 +1480,27 @@ class VGGT_Long:
         for chunk_idx in range(len(self.chunk_indices)-1):
 
             print(f"Aligning {chunk_idx} and {chunk_idx+1} (Total {len(self.chunk_indices)-1})")
+            overlap = self.chunk_indices[chunk_idx][1] - self.chunk_indices[chunk_idx + 1][0]
+            if overlap <= 0:
+                raise ValueError(
+                    f"Chunks {chunk_idx} and {chunk_idx + 1} must overlap, got {overlap} images"
+                )
             chunk_data1 = np.load(os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx}.npy"), allow_pickle=True).item()
             chunk_data2 = np.load(os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx+1}.npy"), allow_pickle=True).item()
             point_map1, point_map2, conf1, conf2, mask = self._build_overlap_alignment_inputs(
                 chunk_data1,
                 chunk_data2,
+                overlap,
             )
             pose_points1, pose_points2, pose_point_weights = self._build_overlap_pose_constraints(
                 chunk_data1,
                 chunk_data2,
+                overlap,
             )
             depth_points1, depth_conf1, depth_points2, depth_conf2 = self._build_overlap_depth_constraints(
                 chunk_data1,
                 chunk_data2,
+                overlap,
             )
 
             if self.config['Model']['Pointcloud_Save'].get('use_conf_filter', True):
@@ -1555,6 +1779,7 @@ class VGGT_Long:
     def run(self):
         print(f"Loading images from {self.img_dir}...")
         self.load_image_list()
+        self.prepare_motion_aware_chunks()
 
         if self.loop_enable:
             self.get_loop_pairs()
@@ -1562,7 +1787,7 @@ class VGGT_Long:
             if self.useDBoW:
                 self.retrieval.close()  # Save CPU Memory
                 gc.collect()
-            else:
+            elif self.precomputed_loop_closures is None:
                 del self.loop_detector  # Save GPU Memory
         torch.cuda.empty_cache()
         print('Loading model...')
@@ -1839,6 +2064,12 @@ if __name__ == '__main__':
                         help='Directory where this run will be written. Defaults to exps/<image_dir>/<time>.')
     parser.add_argument('--disable_sky_mask', action='store_true',
                         help='Disable non-sky masking. By default, sky mask is applied like TALO.')
+    parser.add_argument('--precomputed_loop_closures', type=str, default=None,
+                        help='Reuse a loop-closure text file indexed by loop-camera timestep.')
+    parser.add_argument('--motion_profile', type=str, default=None,
+                        help='Reuse one image-only motion CSV for both chunking and loop filtering.')
+    parser.add_argument('--chunk_plan', type=str, default=None,
+                        help='Reuse a timestep-based chunk plan generated from --motion_profile.')
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -1874,6 +2105,9 @@ if __name__ == '__main__':
         loop_camera=loop_camera,
         traj_camera=traj_camera,
         use_sky_mask=not disable_sky_mask,
+        precomputed_loop_closures=args.precomputed_loop_closures,
+        precomputed_motion_profile=args.motion_profile,
+        precomputed_chunk_plan=args.chunk_plan,
     )
     vggt_long.run()
     vggt_long.close()

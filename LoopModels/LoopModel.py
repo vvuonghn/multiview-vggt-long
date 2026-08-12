@@ -77,9 +77,9 @@ class LoopDetector:
             vggt_long_config=self.config
         )
 
-        model.load_state_dict(torch.load(self.ckpt_path))
-        model = model.eval()
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        model.load_state_dict(torch.load(self.ckpt_path, map_location=device))
+        model = model.eval()
         model = model.to(device)
         print(f"Model loaded: {self.ckpt_path}")
         
@@ -128,7 +128,8 @@ class LoopDetector:
             batch_tensor = torch.stack(batch_imgs).to(self.device)
             
             with torch.no_grad():
-                with torch.autocast(device_type='cuda' if torch.cuda.is_available() else 'cpu', dtype=torch.float16):
+                autocast_dtype = torch.float16 if self.device.type == 'cuda' else torch.bfloat16
+                with torch.autocast(device_type=self.device.type, dtype=autocast_dtype):
                     batch_descriptors = self.model(batch_tensor).cpu()
             
             descriptors.append(batch_descriptors)
@@ -291,4 +292,3 @@ def main():
 if __name__ == "__main__":
     main()
     
-

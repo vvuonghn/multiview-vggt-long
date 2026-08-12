@@ -1,0 +1,75 @@
+inherit_from: "configs/base_config.yaml"
+
+Model:
+  # 1. Input layout and camera selection.
+  n_camera: 2
+  camera_order: "image_2,image_3"
+  loop_camera: "image_2"
+  traj_camera: "image_2"
+
+  # 2. Chunk geometry. KITTI stereo has two synchronized cameras per timestamp.
+  chunk_timesteps: 40
+  overlap_timesteps: 20
+  chunk_alignment_timesteps: 15
+  # Variable-length turn-aware windows are processed one at a time to keep
+  # peak VRAM predictable.
+  chunk_batch_size: 1
+
+  # 3. Motion-aware planning runs before reconstruction. Keep every timestamp;
+  # linear windows use 40 timestamps, while every TURN
+  # contributes one 50-timestamp window centered on the detected turn.
+  motion_aware:
+    enable: true
+    prune_static: false
+    camera: "image_2"
+    motion_model: "relative_pose_trajectory"
+    workers: 8
+    max_width: 640
+    turn_angle_deg: 165.0
+    max_window_timesteps: 50
+    linear_window_timesteps: 40
+    turn_window_timesteps: 50
+    min_overlap_timesteps: 15
+    max_overlap_timesteps: 25
+    turn_merge_gap_timesteps: 20
+
+  # 4. Reconstruction and loop detection.
+  loop_chunk_size: 20
+  loop_enable: true
+  useDBoW: false
+  disable_sky_mask: false
+
+  # 5. Pairwise/loop Sim(3) alignment constraints.
+  sim3_constraint:
+    point_cloud:
+      weight: 0.7
+    camera_pose:
+      weight: 0.3
+      cameras: "image_2,image_3"
+      use_rotation_anchors: true
+      translation_anchor_weight: 1.0
+      rotation_anchor_weight: 0.35
+      rotation_anchor_scale: 0.35
+      min_rotation_anchor_length: 0.05
+
+  # 6. Rig-aware joint optimization runs after initial Sim(3) alignment.
+  rig_aware:
+    enable: true
+    reference_camera: "image_2"
+    max_iterations: 300
+    learning_rate: 0.03
+    optimize_extrinsic: true
+    optimize_intrinsic: false
+    point_edges_per_pair: 20000
+    reproj_points_per_frame: 256
+    lambda_rig_position: 0.5
+    lambda_rig_rotation: 0.5
+    lambda_front_position: 2.0
+    lambda_front_rotation: 2.0
+    lambda_relative_position: 1.0
+    lambda_relative_rotation: 1.0
+    lambda_point: 1.0
+    lambda_reproj: 0.0
+
+  # 7. Final cleanup.
+  delete_temp_files: true

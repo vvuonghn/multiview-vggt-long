@@ -43,6 +43,41 @@ Model:
       max_points: 200000
       seed: 42
 
+  # Keep every synchronized timestamp. Linear windows are capped at 40 and
+  # turn-centered windows at 50; adjacent overlap is computed per window pair.
+  motion_aware:
+    enable: false
+    prune_static: false
+    camera: null
+    motion_model: "pixel_flow"
+    max_window_timesteps: 50
+    linear_window_timesteps: 40
+    turn_window_timesteps: 50
+    min_overlap_timesteps: 15
+    max_width: 640
+    sift_features: 5000
+    sift_contrast_threshold: 0.02
+    match_ratio: 0.75
+    min_matches: 30
+    min_pose_inliers: 10
+    min_inlier_ratio: 0.15
+    ransac_probability: 0.999
+    ransac_threshold: 1.5
+    ransac_max_iterations: 2000
+    ransac_refine_iterations: 10
+    smooth_radius: 2
+    # turn_score is median horizontal flow as a percentage of image width.
+    turn_enter_threshold: 0.5
+    turn_exit_threshold: 0.25
+    turn_enter_frames: 2
+    turn_exit_frames: 3
+    merge_turn_gap: 15
+    min_turn_frames: 12
+    merge_low_motion_gaps: true
+    low_motion_parallax_threshold: 1.0
+    low_motion_max_gap_frames: 120
+    print_every: 100
+
   rig_aware:
     enable: false
     reference_camera: null
@@ -98,8 +133,7 @@ Loop:
   SALAD:
     image_size: [336, 336]
     batch_size: 32
-    similarity_threshold: 0.85 # We found that adjusting the threshold from the original 0.7 to 0.85
-                               # could significantly reduce false matches.
+    similarity_threshold: 0.80
     top_k: 5
     use_nms: True
     nms_threshold: 25

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -9,12 +10,13 @@ from pathlib import Path
 os.environ.setdefault("MPLCONFIGDIR", f"/tmp/matplotlib-{os.getuid()}")
 
 import numpy as np
+import matplotlib.pyplot as plt
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.eval_vis_pcd_traj import align_pred_cam2world_to_gt
+from scripts.eval_vis_pcd_traj import align_pred_cam2world_to_gt, umeyama_alignment
 
 
 def parse_camera_order(value: str) -> list[str]:
@@ -76,9 +78,94 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--traj_camera", default="image_2")
     parser.add_argument("--poses_name", default="camera_poses_all_views.txt")
     parser.add_argument("--eval_traj_ply_path", type=Path, default=None)
+    parser.add_argument("--eval_plot_path", type=Path, default=None)
+    parser.add_argument("--metrics_path", type=Path, default=None)
     parser.add_argument("--traj_camera_scale", type=float, default=None)
     parser.add_argument("--traj_camera_stride", type=int, default=10)
     return parser.parse_args()
+
+
+def align_centers_umeyama(gt_poses: np.ndarray, pred_poses: np.ndarray) -> np.ndarray:
+    gt_centers = gt_poses[:, :3, 3]
+    pred_centers = pred_poses[:, :3, 3]
+    scale, rotation, translation = umeyama_alignment(
+        pred_centers,
+        gt_centers,
+        with_scale=True,
+    )
+    return (scale * (rotation @ pred_centers.T)).T + translation
+
+
+def save_trajectory_comparison(
+    path: Path,
+    gt_centers: np.ndarray,
+    pred_centers: np.ndarray,
+    position_errors: np.ndarray,
+    ate_rmse: float,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig, (trajectory_axis, error_axis) = plt.subplots(
+        1,
+        2,
+        figsize=(14, 6),
+        gridspec_kw={"width_ratios": (1.65, 1.0)},
+    )
+
+    trajectory_axis.plot(
+        gt_centers[:, 0],
+        gt_centers[:, 2],
+        color="#2563eb",
+        linewidth=2.0,
+        label="Ground truth",
+    )
+    trajectory_axis.plot(
+        pred_centers[:, 0],
+        pred_centers[:, 2],
+        color="#dc2626",
+        linewidth=1.6,
+        label="Prediction (Sim(3) aligned)",
+    )
+    residual_stride = max(1, len(gt_centers) // 120)
+    for frame in range(0, len(gt_centers), residual_stride):
+        trajectory_axis.plot(
+            (gt_centers[frame, 0], pred_centers[frame, 0]),
+            (gt_centers[frame, 2], pred_centers[frame, 2]),
+            color="#94a3b8",
+            linewidth=0.45,
+            alpha=0.55,
+            zorder=0,
+        )
+    trajectory_axis.scatter(
+        gt_centers[0, 0], gt_centers[0, 2], color="#2563eb", marker="o", s=55, label="Start"
+    )
+    trajectory_axis.scatter(
+        gt_centers[-1, 0], gt_centers[-1, 2], color="#2563eb", marker="x", s=65, label="End"
+    )
+    trajectory_axis.set_title(f"KITTI trajectory comparison · ATE RMSE = {ate_rmse:.3f} m")
+    trajectory_axis.set_xlabel("World X (m)")
+    trajectory_axis.set_ylabel("World Z (m)")
+    trajectory_axis.axis("equal")
+    trajectory_axis.grid(True, alpha=0.3)
+    trajectory_axis.legend(fontsize=8)
+
+    frames = np.arange(len(position_errors))
+    error_axis.plot(frames, position_errors, color="#f97316", linewidth=1.2)
+    error_axis.axhline(
+        ate_rmse,
+        color="#7c3aed",
+        linestyle="--",
+        linewidth=1.2,
+        label=f"ATE RMSE {ate_rmse:.3f} m",
+    )
+    error_axis.set_title("Per-frame translation error")
+    error_axis.set_xlabel("Frame")
+    error_axis.set_ylabel("Error (m)")
+    error_axis.grid(True, alpha=0.3)
+    error_axis.legend(fontsize=8)
+
+    fig.tight_layout()
+    fig.savefig(path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
 
 
 def main() -> None:
@@ -120,6 +207,41 @@ def main() -> None:
         camera_scale=args.traj_camera_scale,
         camera_stride=args.traj_camera_stride,
     )
+    aligned_pred_centers = align_centers_umeyama(gt_poses, pred_poses)
+    gt_centers = gt_poses[:, :3, 3]
+    position_errors = np.linalg.norm(aligned_pred_centers - gt_centers, axis=1)
+    ate_rmse = float(np.sqrt(np.mean(position_errors ** 2)))
+    metrics = {
+        "frames": int(frame_count),
+        "ATE_RMSE_m": ate_rmse,
+        "mean_translation_error_m": float(np.mean(position_errors)),
+        "median_translation_error_m": float(np.median(position_errors)),
+        "max_translation_error_m": float(np.max(position_errors)),
+    }
+    metrics_path = (
+        args.metrics_path.expanduser().resolve()
+        if args.metrics_path is not None
+        else pred_dir / "evaluation_metrics.json"
+    )
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
+    with metrics_path.open("w", encoding="utf-8") as handle:
+        json.dump(metrics, handle, indent=2)
+
+    plot_path = (
+        args.eval_plot_path.expanduser().resolve()
+        if args.eval_plot_path is not None
+        else pred_dir / "trajectory_gt_pred.png"
+    )
+    save_trajectory_comparison(
+        plot_path,
+        gt_centers,
+        aligned_pred_centers,
+        position_errors,
+        ate_rmse,
+    )
+    print(f"[eval_kitti] ATE RMSE: {ate_rmse:.6f} m")
+    print(f"[eval_kitti] wrote metrics to {metrics_path}")
+    print(f"[eval_kitti] wrote trajectory plot to {plot_path}")
     print(
         f"[eval_kitti] wrote GT and aligned {args.traj_camera} trajectories "
         f"({frame_count} frames) to {output_path}"
