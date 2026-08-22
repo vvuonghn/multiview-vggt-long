@@ -1,0 +1,53 @@
+inherit_from: "configs/base_config.yaml"
+
+Model:
+  n_camera: 6
+  camera_order: "CAM_FRONT,CAM_FRONT_LEFT,CAM_BACK_LEFT,CAM_BACK,CAM_BACK_RIGHT,CAM_FRONT_RIGHT"
+  loop_camera: "CAM_FRONT"
+  traj_camera: "CAM_FRONT"
+
+  # Measured in synchronized nuScenes keyframe timestamps. The multiview
+  # runner multiplies these values by the six selected cameras.
+  chunk_timesteps: 12
+  overlap_timesteps: 6
+  chunk_alignment_timesteps: 4
+  chunk_batch_size: 2
+  pad_to_largest_canvas: true
+
+  loop_chunk_size: 20
+  loop_enable: true
+  useDBoW: false
+  disable_sky_mask: false
+
+  sim3_constraint:
+    point_cloud:
+      weight: 0.5
+    camera_pose:
+      weight: 0.5
+      cameras: "CAM_FRONT"
+      use_rotation_anchors: true
+      translation_anchor_weight: 1.0
+      rotation_anchor_weight: 0.35
+      rotation_anchor_scale: 0.35
+      min_rotation_anchor_length: 0.05
+
+  rig_aware:
+    enable: true
+    reference_camera: "CAM_FRONT"
+    max_iterations: 360
+    learning_rate: 0.02
+    optimize_extrinsic: true
+    optimize_intrinsic: false
+    point_edges_per_pair: 20000
+    reproj_points_per_frame: 256
+    lambda_rig_position: 0.5
+    lambda_rig_rotation: 0.5
+    lambda_front_position: 2.0
+    lambda_front_rotation: 2.0
+    lambda_relative_position: 1.0
+    lambda_relative_rotation: 1.0
+    lambda_point: 1.0
+    lambda_reproj: 0.0
+
+  delete_temp_files: true
+  image_resolution: [1600, 900]
