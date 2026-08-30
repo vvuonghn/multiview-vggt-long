@@ -11,7 +11,7 @@ run_root="${output_root}/${run_time}"
 config_path="configs/multiview-waymo.yaml"
 
 scene_ls=(
-    # 183829460855609442
+    183829460855609442
     3156155872654629090
     3461811179177118163
     4058410353286511411
