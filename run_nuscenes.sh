@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Override these from the environment when needed, for example:
+#   CUDA_VISIBLE_DEVICES=1 ./run_nuscenes.sh scene-0003
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+
+data_root="${NUSCENES_DATA_ROOT:-/home/dal812658/work/data/nuscenes}"
+output_root="${NUSCENES_OUTPUT_ROOT:-exps/nuscenes-multiview}"
+base_config="${NUSCENES_BASE_CONFIG:-configs/multiview-waymo.yaml}"
+python_bin="${PYTHON_BIN:-python}"
+
+camera_order="CAM_FRONT,CAM_FRONT_LEFT,CAM_BACK_LEFT,CAM_BACK,CAM_BACK_RIGHT,CAM_FRONT_RIGHT"
+traj_camera="CAM_FRONT"
+run_time="$(date '+%Y-%m-%d-%H-%M-%S')"
+run_root="${output_root}/${run_time}"
+
+if [[ ! -d "${data_root}" ]]; then
+    echo "NuScenes data root does not exist: ${data_root}" >&2
+    exit 1
+fi
+if [[ ! -f "${base_config}" ]]; then
+    echo "Base config does not exist: ${base_config}" >&2
+    exit 1
+fi
+
+# Keep this runner self-contained: derive a six-camera NuScenes config without
+# modifying the tracked Waymo config.
+config_path="$(mktemp /tmp/multiview-nuscenes.XXXXXX.yaml)"
+trap 'rm -f "${config_path}"' EXIT
+sed \
+    -e 's/n_camera: 5/n_camera: 6/' \
+    -e 's/camera_order: "FRONT,FRONT_LEFT,FRONT_RIGHT,SIDE_LEFT,SIDE_RIGHT"/camera_order: "CAM_FRONT,CAM_FRONT_LEFT,CAM_BACK_LEFT,CAM_BACK,CAM_BACK_RIGHT,CAM_FRONT_RIGHT"/' \
+    -e 's/loop_camera: "FRONT"/loop_camera: "CAM_FRONT"/' \
+    -e 's/traj_camera: "FRONT"/traj_camera: "CAM_FRONT"/' \
+    -e 's/cameras: "FRONT"/cameras: "CAM_FRONT"/' \
+    -e 's/reference_camera: "FRONT"/reference_camera: "CAM_FRONT"/' \
+    -e 's/image_resolution: \[1920,1280\]/image_resolution: [1600,900]/' \
+    "${base_config}" > "${config_path}"
+
+if (( $# > 0 )); then
+    scene_ls=("$@")
+else
+    mapfile -t scene_ls < <(find "${data_root}" -mindepth 1 -maxdepth 1 -type d -name 'scene-*' -printf '%f\n' | sort)
+fi
+
+if (( ${#scene_ls[@]} == 0 )); then
+    echo "No NuScenes scene directories found under ${data_root}" >&2
+    exit 1
+fi
+
+mkdir -p "${run_root}"
+
+for scene in "${scene_ls[@]}"; do
+    data_folder="${data_root}/${scene}"
+    image_dir="${data_folder}/image"
+    scene_run_dir="${run_root}/${scene}"
+
+    if [[ ! -d "${image_dir}" ]]; then
+        echo "Missing image directory for ${scene}: ${image_dir}" >&2
+        exit 1
+    fi
+
+    echo "------------ ${scene} VGGT"
+    mkdir -p "${scene_run_dir}"
+
+    # Step 1: reconstruct all six synchronized NuScenes camera views.
+    "${python_bin}" vggt-long-multiview-parallel.py \
+        --image_dir "${image_dir}" \
+        --config "${config_path}" \
+        --camera_order "${camera_order}" \
+        --loop_camera "${traj_camera}" \
+        --traj_camera "${traj_camera}" \
+        --save_dir "${scene_run_dir}"
+
+    # Step 2a: evaluate the sequential Sim3-only baseline.
+    "${python_bin}" eval/eval_waymo.py \
+        --GT "${data_folder}" \
+        --pred "${scene_run_dir}/_alignment_variants/sim3" \
+        --report_dir "${scene_run_dir}/sim3" \
+        --config "${config_path}" \
+        --camera_order "${camera_order}" \
+        --traj_camera "${traj_camera}" \
+        --gt_cameras "${camera_order}" \
+        --eval_pcd \
+        --eval_traj
+
+    # Step 2b: evaluate the final Sim3 + rig-aware reconstruction.
+    "${python_bin}" eval/eval_waymo.py \
+        --GT "${data_folder}" \
+        --pred "${scene_run_dir}" \
+        --report_dir "${scene_run_dir}/sim3+rig_aware" \
+        --config "${config_path}" \
+        --camera_order "${camera_order}" \
+        --traj_camera "${traj_camera}" \
+        --gt_cameras "${camera_order}" \
+        --eval_pcd \
+        --eval_traj
+
+    # Step 3: render a reconstruction/trajectory comparison video.
+    "${python_bin}" vis/vis_waymo.py \
+        --gt "${data_folder}" \
+        --pred "${scene_run_dir}" \
+        --cameras "${camera_order}" \
+        --pov-camera "${traj_camera}" \
+        --pointcloud pred \
+        --pred-point-source combined_ply
+done
+
+echo "All NuScenes runs completed under ${run_root}"

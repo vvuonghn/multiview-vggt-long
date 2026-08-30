@@ -139,8 +139,8 @@ BASE_POSE_REPORT = OrderedDict([
 ])
 
 
-def build_pose_report(method_pose_reports):
-    report = OrderedDict(BASE_POSE_REPORT)
+def build_pose_report(method_pose_reports, include_baselines=True):
+    report = OrderedDict(BASE_POSE_REPORT if include_baselines else ())
     report.update(method_pose_reports)
     return report
 
@@ -194,8 +194,8 @@ BASE_RECON_REPORT = OrderedDict([
 ])
 
 
-def build_recon_report(method_recon_reports):
-    report = OrderedDict(BASE_RECON_REPORT)
+def build_recon_report(method_recon_reports, include_baselines=True):
+    report = OrderedDict(BASE_RECON_REPORT if include_baselines else ())
     report.update(method_recon_reports)
     return report
 
@@ -528,7 +528,7 @@ def plot_average_comparison(exp_root, output_name=PLOT_FILENAME):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Print Waymo report tables.")
+    parser = argparse.ArgumentParser(description="Print Waymo or nuScenes report tables.")
     parser.add_argument(
         "--exp",
         default=DEFAULT_EXP_NAME,
@@ -541,7 +541,7 @@ def parse_args():
         "--exp_root",
         type=Path,
         default=None,
-        help="Experiment root containing one subdirectory per Waymo sequence.",
+        help="Experiment root containing one subdirectory per sequence/scene.",
     )
     parser.add_argument(
         "--no_plots",
@@ -557,6 +557,8 @@ def parse_args():
 
 
 def main():
+    global SEQUENCES
+
     args = parse_args()
     if args.exp_root:
         exp_root = args.exp_root.expanduser().resolve()
@@ -570,10 +572,28 @@ def main():
     if not exp_root.is_dir():
         raise SystemExit(f"Experiment directory not found: {exp_root}")
 
+    dataset = (
+        "nuscenes"
+        if "nuscenes-multiview" in exp_root.parts
+        else "waymo"
+    )
+
+    if dataset == "nuscenes":
+        SEQUENCES = [
+            child.name
+            for child in sorted(exp_root.iterdir())
+            if child.is_dir()
+            and any((child / method).is_dir() for method in METHOD_DIRS)
+        ]
+        if not SEQUENCES:
+            raise SystemExit(f"No evaluated nuScenes scenes found in: {exp_root}")
+
     method_pose_reports, method_recon_reports = build_method_reports(exp_root)
-    pose_report = build_pose_report(method_pose_reports)
-    recon_report = build_recon_report(method_recon_reports)
+    include_baselines = dataset == "waymo"
+    pose_report = build_pose_report(method_pose_reports, include_baselines)
+    recon_report = build_recon_report(method_recon_reports, include_baselines)
     shared_col_widths = get_shared_col_widths(pose_report, recon_report)
+    print(f"Dataset: {dataset}")
     print(f"OUR exp root: {exp_root}")
 
     print_table(
