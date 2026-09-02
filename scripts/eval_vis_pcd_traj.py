@@ -736,9 +736,13 @@ def write_trajectory_camera_ply(
 
     gt_color = (40 / 255.0, 90 / 255.0, 230 / 255.0)
     pred_color = (245 / 255.0, 145 / 255.0, 20 / 255.0)
+    # Keep the PLY deliberately small: it contains only the two trajectory
+    # tubes and sparse camera-frustum tubes.  Low-poly tubes are sufficient for
+    # an evaluation overlay and avoid the thousands of sphere triangles that
+    # were previously emitted at every camera centre.
     trajectory_radius = max(0.012, 0.018 * scale)
     camera_radius = max(0.008, 0.012 * scale)
-    center_radius = max(0.012, 0.02 * scale)
+    tube_resolution = 4
     mesh = o3d.geometry.TriangleMesh()
     gt_poses = _poses_in_anchor_frame(gt_cam2world, gt_cam2world[0])
     pred_poses = _poses_in_anchor_frame(pred_cam2world, gt_cam2world[0])
@@ -747,15 +751,11 @@ def write_trajectory_camera_ply(
         centers = poses[:, :3, 3]
         for frame_idx in range(len(centers) - 1):
             segment = _cylinder_mesh_between(
-                centers[frame_idx], centers[frame_idx + 1], trajectory_radius, color
+                centers[frame_idx], centers[frame_idx + 1], trajectory_radius, color,
+                resolution=tube_resolution,
             )
             if segment is not None:
                 mesh += segment
-        for center in centers:
-            marker = o3d.geometry.TriangleMesh.create_sphere(radius=center_radius, resolution=8)
-            marker.translate(center)
-            marker.paint_uniform_color(color)
-            mesh += marker
 
         frame_indices = list(range(0, len(poses), camera_stride))
         if frame_indices[-1] != len(poses) - 1:
@@ -764,23 +764,23 @@ def write_trajectory_camera_ply(
             camera_points = _camera_wireframe_world_points(poses[frame_idx], scale)
             for start, end in CAMERA_WIREFRAME_EDGES:
                 segment = _cylinder_mesh_between(
-                    camera_points[start], camera_points[end], camera_radius, color
+                    camera_points[start], camera_points[end], camera_radius, color,
+                    resolution=tube_resolution,
                 )
                 if segment is not None:
                     mesh += segment
 
     output_dir = os.path.dirname(os.path.abspath(output_path))
     os.makedirs(output_dir, exist_ok=True)
-    mesh.compute_vertex_normals()
     if not o3d.io.write_triangle_mesh(
         output_path,
         mesh,
-        write_ascii=True,
+        write_ascii=False,
         write_vertex_colors=True,
-        write_vertex_normals=True,
+        write_vertex_normals=False,
     ):
         raise RuntimeError(f"Failed to write trajectory mesh to {output_path}")
-    print(f"Saved continuous 3D FRONT camera pose mesh to {output_path}")
+    print(f"Saved compact binary GT/pred FRONT camera trajectories to {output_path}")
 
 def align_pred_cam2world_to_gt(gt_cam2world: np.ndarray,
                                pred_cam2world: np.ndarray,

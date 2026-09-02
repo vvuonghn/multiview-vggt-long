@@ -28,6 +28,15 @@ conf_threshold_ls=(
     75
 )
 
+# Motion visualization is image-only post-processing. It does not feed motion
+# artifacts back into reconstruction, alignment, or evaluation.
+motion_camera="FRONT"
+motion_max_width=640
+motion_workers="$(nproc)"
+motion_opencv_threads_per_worker=1
+motion_video_frame_step=2
+motion_video_fps=15
+
 for scene in "${scene_ls[@]}"; do
     for conf_threshold in "${conf_threshold_ls[@]}"; do
         for model in "${model_ls[@]}"; do
@@ -94,6 +103,32 @@ for scene in "${scene_ls[@]}"; do
                 --pov-camera "FRONT" \
                 --pointcloud pred \
                 --pred-point-source combined_ply
+
+            # Step 5: estimate and visualize motion without changing results.
+            motion_dir="${scene_run_dir}/motion"
+            motion_csv="${motion_dir}/motion.csv"
+            mkdir -p "${motion_dir}"
+
+            python utils/motion.py \
+                --image_dir "${image_dir}/${motion_camera}" \
+                --max_width "${motion_max_width}" \
+                --workers "${motion_workers}" \
+                --opencv_threads_per_worker "${motion_opencv_threads_per_worker}" \
+                --output "${motion_dir}/motion.png" \
+                --csv "${motion_csv}" \
+                2>&1 | tee "${motion_dir}/motion.log"
+
+            python scripts/visualize_kitti_motion_loop_causal.py \
+                --image_dir "${image_dir}/${motion_camera}" \
+                --motion_csv "${motion_csv}" \
+                --poses "${data_folder}/cam2world/${motion_camera}" \
+                --kept_loops "${scene_run_dir}/loop_closures.txt" \
+                --rejected_loops "${motion_dir}/loop_closures_motion_rejected_stop.txt" \
+                --output "${motion_dir}/causal_motion_loop.mp4" \
+                --preview "${motion_dir}/causal_motion_loop_preview.png" \
+                --frame_step "${motion_video_frame_step}" \
+                --fps "${motion_video_fps}" \
+                2>&1 | tee "${motion_dir}/causal_motion_loop.log"
 
         done
     done
