@@ -19,19 +19,22 @@ def _select_device(cfg):
 
 
 def _phase_parameter_groups(model, cfg):
-    coarse = [
-        model.chunk_log_scale,
+    rotation = [
         model.chunk_rotvec,
-        model.chunk_translation,
         model.body_rotvec,
+    ]
+    translation = [
+        model.chunk_translation,
         model.body_center,
     ]
-    fine = list(coarse)
+    joint = list(rotation) + list(translation)
+    if cfg.get("optimize_chunk_scale", True):
+        joint.append(model.chunk_log_scale)
     if cfg.get("optimize_extrinsic", True):
-        fine.extend([model.extrinsic_rotvec, model.extrinsic_translation])
+        joint.extend([model.extrinsic_rotvec, model.extrinsic_translation])
     if cfg.get("optimize_intrinsic", False):
-        fine.extend([model.log_fx, model.log_fy, model.cx, model.cy])
-    return {"coarse": coarse, "fine": fine}
+        joint.extend([model.log_fx, model.log_fy, model.cx, model.cy])
+    return {"rotation": rotation, "translation": translation, "joint": joint}
 
 
 def _set_trainable_parameters(model, trainable_params):
@@ -51,15 +54,30 @@ def _evaluate_metrics(model):
 
 def _transform_diagnostics(export, data):
     scale_delta = export["chunk_scale"] - np.exp(data.log_scale_init)
+    log_scale_delta = np.log(np.maximum(export["chunk_scale"], 1e-12)) - data.log_scale_init
     rotation_delta = export["chunk_rotation"] @ np.transpose(
         Rotation.from_rotvec(data.chunk_rotvec_init).as_matrix(), (0, 2, 1)
     )
     rotation_delta_deg = np.rad2deg(Rotation.from_matrix(rotation_delta).magnitude())
     translation_delta = export["chunk_translation"] - data.chunk_translation_init
+    body_rotation_delta = export["body_rotation"] @ np.transpose(
+        Rotation.from_rotvec(data.body_rotvec_init).as_matrix(), (0, 2, 1)
+    )
+    body_rotation_delta_deg = np.rad2deg(
+        Rotation.from_matrix(body_rotation_delta).magnitude()
+    )
+    body_translation_delta = np.linalg.norm(
+        export["body_center"] - data.body_center_init, axis=-1
+    )
     return {
         "max_abs_scale_delta": float(np.max(np.abs(scale_delta))) if scale_delta.size else 0.0,
+        "max_abs_log_scale_delta": float(np.max(np.abs(log_scale_delta))) if log_scale_delta.size else 0.0,
         "max_rotation_delta_deg": float(np.max(rotation_delta_deg)) if rotation_delta_deg.size else 0.0,
         "max_translation_delta": float(np.max(np.linalg.norm(translation_delta, axis=-1))) if translation_delta.size else 0.0,
+        "mean_body_rotation_delta_deg": float(np.mean(body_rotation_delta_deg)) if body_rotation_delta_deg.size else 0.0,
+        "max_body_rotation_delta_deg": float(np.max(body_rotation_delta_deg)) if body_rotation_delta_deg.size else 0.0,
+        "mean_body_translation_delta": float(np.mean(body_translation_delta)) if body_translation_delta.size else 0.0,
+        "max_body_translation_delta": float(np.max(body_translation_delta)) if body_translation_delta.size else 0.0,
     }
 
 
@@ -100,9 +118,19 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
     history = []
     max_iterations = int(cfg["max_iterations"])
     print_every = int(cfg.get("print_every", 25))
-    coarse_iterations = int(round(max_iterations * float(cfg.get("coarse_iteration_ratio", 0.6))))
-    coarse_iterations = min(max(coarse_iterations, 1), max_iterations)
-    fine_iterations = max_iterations - coarse_iterations
+    staged = bool(cfg.get("staged_optimization", False))
+    if staged:
+        rotation_iterations = int(round(max_iterations * float(cfg["rotation_iteration_ratio"])))
+        translation_iterations = int(round(max_iterations * float(cfg["translation_iteration_ratio"])))
+        rotation_iterations = min(max(rotation_iterations, 1), max_iterations)
+        translation_iterations = min(
+            max(translation_iterations, 1), max_iterations - rotation_iterations
+        )
+        joint_iterations = max_iterations - rotation_iterations - translation_iterations
+    else:
+        rotation_iterations = 0
+        translation_iterations = 0
+        joint_iterations = max_iterations
     fine_learning_rate = float(cfg["learning_rate"]) * float(cfg.get("fine_learning_rate_scale", 0.35))
     init_metrics = _evaluate_metrics(model)
     best_metrics = deepcopy(init_metrics)
@@ -123,8 +151,13 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
         f"loop_scale_rmse={init_metrics.get('loop_scale_rmse', 0.0):.6g}"
     )
     phase_specs = [
-        ("coarse", coarse_iterations, float(cfg["learning_rate"])),
-        ("fine", fine_iterations, fine_learning_rate),
+        ("rotation", rotation_iterations, float(cfg["learning_rate"])),
+        (
+            "translation",
+            translation_iterations,
+            float(cfg["learning_rate"]) * float(cfg["translation_learning_rate_scale"]),
+        ),
+        ("joint", joint_iterations, fine_learning_rate),
     ]
     scheduler_patience = int(cfg.get("scheduler_patience", 30))
     scheduler_factor = float(cfg.get("scheduler_factor", 0.5))
@@ -190,12 +223,19 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
                     f"point_rmse={row['point_rmse']:.6g} "
                     f"loop_trans_rmse={row.get('loop_translation_rmse', 0.0):.6g} "
                     f"loop_rot_rmse={row.get('loop_rotation_rmse', 0.0):.6g} "
+                    f"velocity_rmse={row.get('velocity_rmse', 0.0):.6g} "
+                    f"rot_smooth_rmse={row.get('rotation_smoothness_rmse', 0.0):.6g} "
+                    f"scale_smooth_rmse={row.get('scale_smoothness_rmse', 0.0):.6g} "
+                    f"rel_local_t={row.get('relative_pose_local_translation_rmse', 0.0):.6g} "
+                    f"rel_local_r={row.get('relative_pose_local_rotation_rmse', 0.0):.6g} "
+                    f"rel_multi_t={row.get('relative_pose_multiscale_translation_rmse', 0.0):.6g} "
+                    f"rel_multi_r={row.get('relative_pose_multiscale_rotation_rmse', 0.0):.6g} "
                     f"reproj_rmse={row['reprojection_rmse']:.6g}"
                 )
 
             global_iteration += 1
             if (
-                phase_name == "fine"
+                phase_name == "joint"
                 and last_best_global_iteration >= 0
                 and (global_iteration - last_best_global_iteration) >= early_stop_patience
             ):
@@ -222,8 +262,20 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
         "num_loop_constraints": int(len(data.loop_chunk_a)),
         "camera_order": data.camera_order,
         "reference_camera": data.reference_camera,
+        "body_initialization": "latest_reference_camera_observation",
         "optimize_extrinsic": bool(cfg.get("optimize_extrinsic", True)),
         "optimize_intrinsic": bool(cfg.get("optimize_intrinsic", False)),
+        "per_scene_regularization": {
+            "lambda_body_prior": float(cfg["lambda_body_prior"]),
+            "lambda_velocity": float(cfg["lambda_velocity"]),
+            "lambda_rotation_smoothness": float(cfg["lambda_rotation_smoothness"]),
+            "lambda_scale_smoothness": float(cfg["lambda_scale_smoothness"]),
+            "lambda_relative_pose_local": float(cfg["lambda_relative_pose_local"]),
+            "lambda_relative_pose_multiscale": float(cfg["lambda_relative_pose_multiscale"]),
+            "relative_pose_deltas": [int(v) for v in cfg["relative_pose_deltas"]],
+            "staged_optimization": bool(cfg["staged_optimization"]),
+            "optimize_chunk_scale": bool(cfg["optimize_chunk_scale"]),
+        },
     }
     _write_outputs(runner.output_dir, data, export, history, diagnostics)
     absolute_sim3 = [

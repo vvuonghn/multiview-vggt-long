@@ -10,6 +10,10 @@ Weights:
 Model:
   chunk_size: 60
   overlap: 30
+  # continuous: classic boundary overlap
+  # non_continuous: rolling hybrid sparse anchors plus new contiguous frames
+  overlap_mode: continuous
+  non_continuous_dilation: 2
   loop_chunk_size: 20 # imgs of loop chunk = 2 * loop_chunk_size
   loop_enable: True
   useDBoW: False
@@ -50,6 +54,11 @@ Model:
     learning_rate: 0.03
     optimize_extrinsic: true
     optimize_intrinsic: false
+    optimize_chunk_scale: true
+    staged_optimization: false
+    rotation_iteration_ratio: 0.25
+    translation_iteration_ratio: 0.35
+    translation_learning_rate_scale: 0.7
     device: "cuda"
     dtype: "float32"
     print_every: 25
@@ -65,6 +74,22 @@ Model:
     lambda_relative_rotation: 1.0
     lambda_point: 1.0
     lambda_reproj: 0.0
+    # Structured per-scene test-time regularization. Defaults are disabled here
+    # so existing single-view/other-dataset configs remain backward compatible.
+    lambda_body_prior: 0.0
+    lambda_velocity: 0.0
+    lambda_rotation_smoothness: 0.0
+    lambda_scale_smoothness: 0.0
+    lambda_relative_pose_local: 0.0
+    lambda_relative_pose_multiscale: 0.0
+    relative_pose_deltas: [1, 5, 10, 20]
+    sigma_body_translation: 1.0
+    sigma_body_rotation: 0.1
+    sigma_velocity: 0.5
+    sigma_rotation_velocity: 0.05
+    sigma_scale_smoothness: 0.05
+    sigma_relative_pose_translation: 0.10
+    sigma_relative_pose_rotation: 0.03
     lambda_intrinsic_prior: 0.0001
     lambda_extrinsic_prior: 0.1
     lambda_extrinsic_rotation_prior: 0.1

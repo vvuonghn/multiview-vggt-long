@@ -113,21 +113,20 @@ def _build_relative_rig_edges(observations, reference_camera_idx):
     )
 
 
-def _sample_point_edges(chunk_a, chunk_b, range_a, range_b, alignment_count, overlap, max_edges, seed):
+def _sample_point_edges(chunk_a, chunk_b, local_a, local_b, max_edges, seed):
     data_a = chunk_a["data"]
     data_b = chunk_b["data"]
-    start_b = overlap - alignment_count
-    points_a = data_a["world_points"][-alignment_count:]
-    points_b = data_b["world_points"][start_b:overlap]
-    conf_a = data_a["world_points_conf"][-alignment_count:]
-    conf_b = data_b["world_points_conf"][start_b:overlap]
+    points_a = data_a["world_points"][local_a]
+    points_b = data_b["world_points"][local_b]
+    conf_a = data_a["world_points_conf"][local_a]
+    conf_b = data_b["world_points_conf"][local_b]
 
     valid = np.isfinite(points_a).all(axis=-1) & np.isfinite(points_b).all(axis=-1)
     valid &= conf_a > 0
     valid &= conf_b > 0
     if data_a.get("mask") is not None and data_b.get("mask") is not None:
-        mask_a = np.asarray(data_a["mask"][-alignment_count:]).squeeze().astype(bool)
-        mask_b = np.asarray(data_b["mask"][start_b:overlap]).squeeze().astype(bool)
+        mask_a = np.asarray(data_a["mask"])[local_a].squeeze().astype(bool)
+        mask_b = np.asarray(data_b["mask"])[local_b].squeeze().astype(bool)
         valid &= mask_a & mask_b
 
     idx = np.argwhere(valid)
@@ -173,7 +172,7 @@ def _sample_reprojection_points(chunks, img_meta, camera_to_idx, time_to_idx, ma
         if mask is not None:
             mask = np.asarray(mask).squeeze().astype(bool)
         for local_idx in range(frame_count):
-            global_idx = chunk["range"][0] + local_idx
+            global_idx = chunk["frame_indices"][local_idx]
             if global_idx >= len(img_meta):
                 continue
             meta = img_meta[global_idx]
@@ -228,10 +227,11 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
     for chunk_idx, chunk_range in enumerate(runner.chunk_indices):
         path = os.path.join(runner.result_unaligned_dir, f"chunk_{chunk_idx}.npy")
         data = np.load(path, allow_pickle=True).item()
-        chunks.append({"idx": chunk_idx, "range": chunk_range, "data": data})
+        frame_indices = runner._chunk_image_indices(chunk_idx)
+        chunks.append({"idx": chunk_idx, "range": chunk_range, "frame_indices": frame_indices, "data": data})
         extrinsics = np.asarray(data["extrinsic"], dtype=np.float64)
         intrinsics = data.get("intrinsic")
-        for local_idx, global_idx in enumerate(range(chunk_range[0], chunk_range[1])):
+        for local_idx, global_idx in enumerate(frame_indices):
             if global_idx >= len(runner.img_meta):
                 continue
             meta = runner.img_meta[global_idx]
@@ -287,6 +287,26 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
 
     body_rs, body_cs = [], []
     for time_idx in range(time_count):
+        # Match the trajectory materialization policy used by the Sim(3)
+        # baseline: an overlapping global frame is overwritten by the newest
+        # chunk.  Starting the body latent from an all-camera/all-chunk median
+        # changes the trajectory before optimization and can make ATE worse
+        # even when the learned correction itself is tiny.
+        reference_observations = [
+            obs
+            for obs in observations
+            if obs["time_idx"] == time_idx and obs["camera_idx"] == ref_idx
+        ]
+        if reference_observations:
+            reference = max(reference_observations, key=lambda obs: obs["chunk_idx"])
+            re = extr_r[ref_idx]
+            te = extr_t[ref_idx]
+            rb = reference["global_rotation_init"] @ re.T
+            cb = reference["global_center_init"] - rb @ te
+            body_rs.append(rb)
+            body_cs.append(cb)
+            continue
+
         cand_r, cand_c = [], []
         for obs in observations:
             if obs["time_idx"] != time_idx:
@@ -303,15 +323,13 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
     relative_rig = _build_relative_rig_edges(observations, ref_idx)
 
     edge_parts = []
-    alignment_count = int(getattr(runner, "chunk_alignment", runner.overlap))
     for chunk_idx in range(chunk_count - 1):
+        local_a, local_b = runner._overlap_local_indices(chunk_idx)
         part = _sample_point_edges(
             chunks[chunk_idx],
             chunks[chunk_idx + 1],
-            runner.chunk_indices[chunk_idx],
-            runner.chunk_indices[chunk_idx + 1],
-            alignment_count,
-            runner.overlap,
+            local_a,
+            local_b,
             int(cfg["point_edges_per_pair"]),
             int(cfg["seed"]) + chunk_idx,
         )

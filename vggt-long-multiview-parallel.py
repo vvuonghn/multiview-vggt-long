@@ -49,6 +49,7 @@ import sys
 
 from loop_utils.config_utils import load_config
 from pathlib import Path
+from utils.chunking import build_timestep_chunks, normalize_overlap_mode, shared_local_indices
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".JPG", ".JPEG", ".PNG")
 DEFAULT_CAMERA_ORDER = ("FRONT", "FRONT_LEFT", "FRONT_RIGHT", "SIDE_LEFT", "SIDE_RIGHT")
@@ -355,6 +356,12 @@ class VGGT_Long:
         self.chunk_size = self.config['Model']['chunk_size']
         self.overlap = self.config['Model']['overlap']
         self.chunk_alignment = self.overlap
+        self.overlap_mode = normalize_overlap_mode(
+            self.config['Model'].get('overlap_mode', 'continuous')
+        )
+        self.non_continuous_dilation = int(
+            self.config['Model'].get('non_continuous_dilation', 2)
+        )
         self.chunk_batch_size = max(
             1,
             int(self.config['Model'].get(
@@ -411,7 +418,8 @@ class VGGT_Long:
         else:
             raise ValueError(f"Unsupported model: {self.config['Weights']['model']}. ")
 
-        self.chunk_indices = None # [(begin_idx, end_idx), ...]
+        self.chunk_indices = None # bounding ranges, retained for loop detection
+        self.chunk_frame_indices = None # exact ordered image indices used by each chunk
 
         self.loop_list = [] # e.g. [(1584, 139), ...]
 
@@ -444,6 +452,20 @@ class VGGT_Long:
         chunk_timesteps = model_config.get("chunk_timesteps")
         overlap_timesteps = model_config.get("overlap_timesteps")
         chunk_alignment_timesteps = model_config.get("chunk_alignment_timesteps")
+        self.overlap_mode = normalize_overlap_mode(model_config.get("overlap_mode", self.overlap_mode))
+        self.non_continuous_dilation = int(
+            model_config.get("non_continuous_dilation", self.non_continuous_dilation)
+        )
+        if self.non_continuous_dilation < 1:
+            raise ValueError("Model.non_continuous_dilation must be at least 1")
+        if self.overlap_mode == "non_continuous" and self.loop_enable:
+            # The existing loop-closure code addresses local data through continuous
+            # [begin, end) ranges.  It must not silently align the wrong observations.
+            print(
+                "[OVERLAP WARNING] loop closure is disabled for non_continuous overlap; "
+                "sequential chunk alignment and rig-aware optimization remain enabled."
+            )
+            self.loop_enable = False
 
         if chunk_timesteps is not None:
             self.chunk_size = int(chunk_timesteps) * num_cameras
@@ -476,11 +498,56 @@ class VGGT_Long:
             )
 
         print(
-            f"Multiview chunk settings: chunk_size={self.chunk_size} images "
+            f"Multiview chunk settings: overlap_mode={self.overlap_mode}, "
+            f"dilation={self.non_continuous_dilation}, "
+            f"chunk_size={self.chunk_size} images "
             f"({self.chunk_size / num_cameras:g} timestamps), overlap={self.overlap} images "
             f"({self.overlap / num_cameras:g} timestamps), chunk_alignment={self.chunk_alignment} images "
             f"({self.chunk_alignment / num_cameras:g} timestamps)"
         )
+
+    def _chunk_image_indices(self, chunk_idx):
+        if self.chunk_frame_indices is not None:
+            return self.chunk_frame_indices[chunk_idx]
+        start_idx, end_idx = self.chunk_indices[chunk_idx]
+        return list(range(start_idx, end_idx))
+
+    def _chunk_image_paths(self, chunk_idx):
+        return [self.img_list[idx] for idx in self._chunk_image_indices(chunk_idx)]
+
+    def _overlap_local_indices(self, chunk_idx):
+        indices_a = self._chunk_image_indices(chunk_idx)
+        indices_b = self._chunk_image_indices(chunk_idx + 1)
+        local_a, local_b = shared_local_indices(indices_a, indices_b)
+        if len(local_a) < self.chunk_alignment:
+            raise ValueError(
+                f"Chunks {chunk_idx} and {chunk_idx + 1} share {len(local_a)} images, "
+                f"fewer than chunk_alignment={self.chunk_alignment}"
+            )
+        if len(local_a) == self.chunk_alignment:
+            return local_a, local_b
+        if self.overlap_mode == "continuous":
+            # Preserve the previous implementation: use the latest part of the
+            # contiguous overlap when alignment_count < overlap_count.
+            return local_a[-self.chunk_alignment:], local_b[-self.chunk_alignment:]
+
+        # Select complete synchronized timestamps, distributed over the overlap.
+        num_cameras = len(self.active_camera_order) if self.is_multiview else 1
+        shared_global = [indices_a[idx] for idx in local_a]
+        groups = [
+            list(range(start, min(start + num_cameras, len(shared_global))))
+            for start in range(0, len(shared_global), num_cameras)
+        ]
+        group_limit = self.chunk_alignment // num_cameras
+        if group_limit == 1:
+            chosen_groups = [groups[len(groups) // 2]]
+        else:
+            chosen_groups = [
+                groups[round(idx * (len(groups) - 1) / (group_limit - 1))]
+                for idx in range(group_limit)
+            ]
+        chosen = [idx for group in chosen_groups for idx in group]
+        return [local_a[idx] for idx in chosen], [local_b[idx] for idx in chosen]
 
     def load_image_list(self):
         flat_images = _image_files_in_dir(self.img_dir)
@@ -553,12 +620,13 @@ class VGGT_Long:
         with open(manifest_path, "w") as f:
             f.write("pcd_file,chunk_idx,time_idx,stem,image_names_ordered\n")
             num_cameras = len(self.active_camera_order)
-            for chunk_idx, (start_idx, end_idx) in enumerate(self.chunk_indices):
+            for chunk_idx in range(len(self.chunk_indices)):
                 pcd_file = f"{chunk_idx}_pcd.ply"
-                for group_start in range(start_idx, end_idx, num_cameras):
-                    group_end = min(group_start + num_cameras, end_idx)
-                    group_meta = self.img_meta[group_start:group_end]
-                    group_paths = self.img_list[group_start:group_end]
+                image_indices = self._chunk_image_indices(chunk_idx)
+                for group_start in range(0, len(image_indices), num_cameras):
+                    group_indices = image_indices[group_start:group_start + num_cameras]
+                    group_meta = [self.img_meta[idx] for idx in group_indices]
+                    group_paths = [self.img_list[idx] for idx in group_indices]
                     if not group_meta:
                         continue
 
@@ -583,12 +651,15 @@ class VGGT_Long:
             f.write(f"chunk_size_images: {self.chunk_size}\n")
             f.write(f"overlap_images: {self.overlap}\n")
             f.write(f"chunk_alignment_images: {self.chunk_alignment}\n")
+            f.write(f"overlap_mode: {self.overlap_mode}\n")
+            f.write(f"non_continuous_dilation: {self.non_continuous_dilation}\n")
             f.write(f"num_cameras: {len(self.active_camera_order)}\n\n")
-            for chunk_idx, (start_idx, end_idx) in enumerate(self.chunk_indices):
-                first_meta = self.img_meta[start_idx]
-                last_meta = self.img_meta[end_idx - 1]
+            for chunk_idx in range(len(self.chunk_indices)):
+                image_indices = self._chunk_image_indices(chunk_idx)
+                first_meta = self.img_meta[image_indices[0]]
+                last_meta = self.img_meta[image_indices[-1]]
                 f.write(
-                    f"chunk {chunk_idx}: image_idx=[{start_idx},{end_idx}) "
+                    f"chunk {chunk_idx}: image_indices={image_indices} "
                     f"time_idx=[{first_meta['time_idx']},{last_meta['time_idx']}] "
                     f"stem=[{first_meta['stem']},{last_meta['stem']}]\n"
                 )
@@ -599,14 +670,15 @@ class VGGT_Long:
                     f"  last:  {last_meta['time_idx']} {last_meta['camera']} {last_meta['stem']}\n"
                 )
                 if chunk_idx > 0:
-                    prev_start, prev_end = self.chunk_indices[chunk_idx - 1]
-                    prev_overlap = self.img_meta[prev_end - self.overlap:prev_end]
-                    curr_overlap = self.img_meta[start_idx:start_idx + self.overlap]
-                    overlap_ok = prev_overlap == curr_overlap
-                    first_overlap = curr_overlap[0]
-                    last_overlap = curr_overlap[-1]
+                    prev_indices = self._chunk_image_indices(chunk_idx - 1)
+                    prev_set = set(prev_indices)
+                    shared_indices = [idx for idx in image_indices if idx in prev_set]
+                    overlap_ok = len(shared_indices) == self.overlap
+                    first_overlap = self.img_meta[shared_indices[0]]
+                    last_overlap = self.img_meta[shared_indices[-1]]
                     f.write(
                         f"  overlap_with_prev: {overlap_ok} "
+                        f"image_indices={shared_indices} "
                         f"time_idx=[{first_overlap['time_idx']},{last_overlap['time_idx']}] "
                         f"stem=[{first_overlap['stem']},{last_overlap['stem']}]\n"
                     )
@@ -668,7 +740,7 @@ class VGGT_Long:
         self.loop_detection_dir = loop_dir
         return loop_dir
 
-    def _build_overlap_alignment_inputs(self, chunk_data1, chunk_data2):
+    def _build_overlap_alignment_inputs(self, chunk_data1, chunk_data2, chunk_idx):
         if self.is_multiview:
             num_cameras = len(self.active_camera_order)
             if self.chunk_size % num_cameras != 0:
@@ -695,18 +767,16 @@ class VGGT_Long:
                 f"{num_cameras} cameras = {self.chunk_alignment} frame point maps"
             )
 
-        alignment_count = self.chunk_alignment
-        chunk2_alignment_start = self.overlap - alignment_count
-        chunk2_alignment_end = self.overlap
-        point_map1 = chunk_data1['world_points'][-alignment_count:]
-        point_map2 = chunk_data2['world_points'][chunk2_alignment_start:chunk2_alignment_end]
-        conf1 = chunk_data1['world_points_conf'][-alignment_count:]
-        conf2 = chunk_data2['world_points_conf'][chunk2_alignment_start:chunk2_alignment_end]
+        local1, local2 = self._overlap_local_indices(chunk_idx)
+        point_map1 = chunk_data1['world_points'][local1]
+        point_map2 = chunk_data2['world_points'][local2]
+        conf1 = chunk_data1['world_points_conf'][local1]
+        conf2 = chunk_data2['world_points_conf'][local2]
 
         mask = None
         if chunk_data1["mask"] is not None:
-            mask1 = chunk_data1["mask"][-alignment_count:]
-            mask2 = chunk_data2["mask"][chunk2_alignment_start:chunk2_alignment_end]
+            mask1 = chunk_data1["mask"][local1]
+            mask2 = chunk_data2["mask"][local2]
             mask = mask1.squeeze() & mask2.squeeze()
 
         return point_map1, point_map2, conf1, conf2, mask
@@ -760,6 +830,9 @@ class VGGT_Long:
         return world_points
 
     def _build_depth_constraints(self, chunk_data, begin, end):
+        return self._build_depth_constraints_at_indices(chunk_data, list(range(begin, end)))
+
+    def _build_depth_constraints_at_indices(self, chunk_data, indices):
         sim3_constraint, constraint_weights = get_sim3_constraint_config(self.config)
         depth_constraint_config = sim3_constraint.get("deep", {})
         if constraint_weights["deep"] <= 0.0:
@@ -768,18 +841,18 @@ class VGGT_Long:
         if any(key not in chunk_data or chunk_data[key] is None for key in required_keys):
             return None, None
 
-        depth = np.asarray(chunk_data["depth"])[begin:end]
+        depth = np.asarray(chunk_data["depth"])[indices]
         depth_points = self._unproject_depth_to_world_points(
             depth,
-            np.asarray(chunk_data["extrinsic"])[begin:end],
-            np.asarray(chunk_data["intrinsic"])[begin:end],
+            np.asarray(chunk_data["extrinsic"])[indices],
+            np.asarray(chunk_data["intrinsic"])[indices],
         )
 
         depth_conf = chunk_data.get("depth_conf")
         if depth_conf is None:
             depth_conf = np.ones(depth_points.shape[:-1], dtype=np.float32)
         else:
-            depth_conf = np.asarray(depth_conf)[begin:end]
+            depth_conf = np.asarray(depth_conf)[indices]
             if depth_conf.ndim == 4 and depth_conf.shape[-1] == 1:
                 depth_conf = depth_conf[..., 0]
 
@@ -792,20 +865,10 @@ class VGGT_Long:
         depth_conf = depth_conf.astype(np.float32, copy=False) * valid_depth.astype(np.float32)
         return depth_points, depth_conf
 
-    def _build_overlap_depth_constraints(self, chunk_data1, chunk_data2):
-        alignment_count = self.chunk_alignment
-        chunk2_alignment_start = self.overlap - alignment_count
-        chunk2_alignment_end = self.overlap
-        depth_points1, depth_conf1 = self._build_depth_constraints(
-            chunk_data1,
-            len(chunk_data1["world_points"]) - alignment_count,
-            len(chunk_data1["world_points"]),
-        )
-        depth_points2, depth_conf2 = self._build_depth_constraints(
-            chunk_data2,
-            chunk2_alignment_start,
-            chunk2_alignment_end,
-        )
+    def _build_overlap_depth_constraints(self, chunk_data1, chunk_data2, chunk_idx):
+        local1, local2 = self._overlap_local_indices(chunk_idx)
+        depth_points1, depth_conf1 = self._build_depth_constraints_at_indices(chunk_data1, local1)
+        depth_points2, depth_conf2 = self._build_depth_constraints_at_indices(chunk_data2, local2)
         return depth_points1, depth_conf1, depth_points2, depth_conf2
 
     def _build_range_depth_constraints(self, chunk_data, local_begin, local_end, loop_data, loop_begin, loop_end):
@@ -945,22 +1008,16 @@ class VGGT_Long:
         )
         return selected
 
-    def _build_overlap_pose_constraints(self, chunk_data1, chunk_data2):
+    def _build_overlap_pose_constraints(self, chunk_data1, chunk_data2, chunk_idx):
         _, constraint_weights = get_sim3_constraint_config(self.config)
         if constraint_weights["camera_pose"] <= 0.0:
             return None, None, None
         if "extrinsic" not in chunk_data1 or "extrinsic" not in chunk_data2:
             return None, None, None
 
-        alignment_count = self.chunk_alignment
-        chunk2_alignment_start = self.overlap - alignment_count
-        chunk2_alignment_end = self.overlap
-        extrinsics1 = np.asarray(
-            chunk_data1["extrinsic"][-alignment_count:]
-        )
-        extrinsics2 = np.asarray(
-            chunk_data2["extrinsic"][chunk2_alignment_start:chunk2_alignment_end]
-        )
+        local1, local2 = self._overlap_local_indices(chunk_idx)
+        extrinsics1 = np.asarray(chunk_data1["extrinsic"])[local1]
+        extrinsics2 = np.asarray(chunk_data2["extrinsic"])[local2]
         extrinsics1 = self._select_camera_pose_extrinsics(extrinsics1)
         extrinsics2 = self._select_camera_pose_extrinsics(extrinsics2)
         return self._build_pose_anchor_constraints(extrinsics1, extrinsics2)
@@ -1037,7 +1094,11 @@ class VGGT_Long:
         )
         chunk_timer = time.perf_counter()
         start_idx, end_idx = range_1
-        chunk_image_paths = self.img_list[start_idx:end_idx]
+        chunk_image_paths = (
+            self._chunk_image_paths(chunk_idx)
+            if not is_loop and range_2 is None and chunk_idx is not None
+            else self.img_list[start_idx:end_idx]
+        )
         if range_2 is not None:
             start_idx, end_idx = range_2
             chunk_image_paths += self.img_list[start_idx:end_idx]
@@ -1068,9 +1129,9 @@ class VGGT_Long:
         if not is_loop and range_2 is None:
             extrinsics = predictions['extrinsic']
             intrinsics = predictions['intrinsic']
-            chunk_range = self.chunk_indices[chunk_idx]
-            self.all_camera_poses.append((chunk_range, extrinsics))
-            self.all_camera_intrinsics.append((chunk_range, intrinsics))
+            frame_indices = self._chunk_image_indices(chunk_idx)
+            self.all_camera_poses.append((frame_indices, extrinsics))
+            self.all_camera_intrinsics.append((frame_indices, intrinsics))
 
         predictions['depth'] = np.squeeze(predictions['depth'])
         mask_start = time.perf_counter()
@@ -1104,7 +1165,7 @@ class VGGT_Long:
         batch_timer = time.perf_counter()
         chunk_labels = [f"chunk_{idx}" for idx in chunk_indices]
         chunk_ranges = [self.chunk_indices[idx] for idx in chunk_indices]
-        chunk_image_paths = [self.img_list[start:end] for start, end in chunk_ranges]
+        chunk_image_paths = [self._chunk_image_paths(idx) for idx in chunk_indices]
         lengths = {len(paths) for paths in chunk_image_paths}
 
         if len(lengths) != 1:
@@ -1130,8 +1191,9 @@ class VGGT_Long:
             predictions['depth'] = np.squeeze(predictions['depth'])
             print(f"[Timing][{chunk_label}] postprocess numpy: {time.perf_counter() - cpu_start:.3f}s")
 
-            self.all_camera_poses.append((chunk_range, predictions['extrinsic']))
-            self.all_camera_intrinsics.append((chunk_range, predictions['intrinsic']))
+            frame_indices = self._chunk_image_indices(chunk_idx)
+            self.all_camera_poses.append((frame_indices, predictions['extrinsic']))
+            self.all_camera_intrinsics.append((frame_indices, predictions['intrinsic']))
 
             mask_start = time.perf_counter()
             self._apply_non_sky_confidence_mask(predictions, image_paths)
@@ -1220,17 +1282,24 @@ class VGGT_Long:
     def process_long_sequence(self):
         if self.overlap >= self.chunk_size:
             raise ValueError(f"[SETTING ERROR] Overlap ({self.overlap}) must be less than chunk size ({self.chunk_size})")
-        if len(self.img_list) <= self.chunk_size:
-            num_chunks = 1
-            self.chunk_indices = [(0, len(self.img_list))]
-        else:
-            step = self.chunk_size - self.overlap
-            num_chunks = (len(self.img_list) - self.overlap + step - 1) // step
-            self.chunk_indices = []
-            for i in range(num_chunks):
-                start_idx = i * step
-                end_idx = min(start_idx + self.chunk_size, len(self.img_list))
-                self.chunk_indices.append((start_idx, end_idx))
+        num_cameras = len(self.active_camera_order) if self.is_multiview else 1
+        if self.chunk_size % num_cameras or self.overlap % num_cameras:
+            raise ValueError("chunk_size and overlap must contain complete synchronized timestamps")
+        timestep_chunks = build_timestep_chunks(
+            total=len(self.img_list) // num_cameras,
+            size=self.chunk_size // num_cameras,
+            overlap=self.overlap // num_cameras,
+            mode=self.overlap_mode,
+            dilation=self.non_continuous_dilation,
+        )
+        self.chunk_frame_indices = [
+            [time_idx * num_cameras + camera_idx for time_idx in chunk for camera_idx in range(num_cameras)]
+            for chunk in timestep_chunks
+        ]
+        self.chunk_indices = [
+            (indices[0], indices[-1] + 1) for indices in self.chunk_frame_indices
+        ]
+        num_chunks = len(self.chunk_indices)
         self.save_chunk_manifest()
 
         for batch_start in range(0, len(self.chunk_indices), self.chunk_batch_size):
@@ -1269,14 +1338,17 @@ class VGGT_Long:
             point_map1, point_map2, conf1, conf2, mask = self._build_overlap_alignment_inputs(
                 chunk_data1,
                 chunk_data2,
+                chunk_idx,
             )
             pose_points1, pose_points2, pose_point_weights = self._build_overlap_pose_constraints(
                 chunk_data1,
                 chunk_data2,
+                chunk_idx,
             )
             depth_points1, depth_conf1, depth_points2, depth_conf2 = self._build_overlap_depth_constraints(
                 chunk_data1,
                 chunk_data2,
+                chunk_idx,
             )
 
             if self.config['Model']['Pointcloud_Save'].get('use_conf_filter', True):
@@ -1546,7 +1618,12 @@ class VGGT_Long:
             aligned_path = os.path.join(self.result_aligned_dir, f"chunk_{chunk_idx + 1}.npy")
             np.save(aligned_path, chunk_data)
 
-        all_poses, all_intrinsics, traj_camera = self.build_aligned_camera_poses()
+        if rig_aware_result is not None:
+            all_poses, all_intrinsics, traj_camera = self.build_rig_aware_camera_poses(
+                rig_aware_result
+            )
+        else:
+            all_poses, all_intrinsics, traj_camera = self.build_aligned_camera_poses()
         self.save_aligned_pointclouds()
         self.save_camera_poses(all_poses, all_intrinsics, traj_camera)
         
@@ -1581,16 +1658,16 @@ class VGGT_Long:
         all_poses = [None] * len(self.img_list)
         all_intrinsics = [None] * len(self.img_list)
 
-        first_chunk_range, first_chunk_extrinsics = self.all_camera_poses[0]
+        first_chunk_indices, first_chunk_extrinsics = self.all_camera_poses[0]
         _, first_chunk_intrinsics = self.all_camera_intrinsics[0]
-        for i, idx in enumerate(range(first_chunk_range[0], first_chunk_range[1])):
+        for i, idx in enumerate(first_chunk_indices):
             c2w = first_chunk_extrinsics[i]
             all_poses[idx] = c2w
             if first_chunk_intrinsics is not None:
                 all_intrinsics[idx] = first_chunk_intrinsics[i]
 
         for chunk_idx in range(1, len(self.all_camera_poses)):
-            chunk_range, chunk_extrinsics = self.all_camera_poses[chunk_idx]
+            chunk_indices, chunk_extrinsics = self.all_camera_poses[chunk_idx]
             _, chunk_intrinsics = self.all_camera_intrinsics[chunk_idx]
             s, R, t = sim3_transforms[
                 chunk_idx - 1]  # When call self.save_camera_poses(), all the sim3 are aligned to the first chunk.
@@ -1599,7 +1676,7 @@ class VGGT_Long:
             S[:3, :3] = s * R
             S[:3, 3] = t
 
-            for i, idx in enumerate(range(chunk_range[0], chunk_range[1])):
+            for i, idx in enumerate(chunk_indices):
                 c2w = chunk_extrinsics[i]  #
 
                 transformed_c2w = S @ c2w  # Be aware of the left multiplication!
@@ -1616,6 +1693,71 @@ class VGGT_Long:
                 f"{self.active_camera_order}"
             )
 
+        return all_poses, all_intrinsics, traj_camera
+
+    def build_rig_aware_camera_poses(self, rig_aware_result):
+        """Materialize the optimized per-timestep rig trajectory.
+
+        The joint optimizer estimates one body pose per global timestep and one
+        body-to-camera extrinsic per camera.  Using only its chunk Sim(3) output
+        would discard the trajectory variables optimized by the motion and rig
+        losses.
+        """
+        data = rig_aware_result["data"]
+        export = rig_aware_result["export"]
+        time_to_idx = {
+            time_value.item() if hasattr(time_value, "item") else time_value: idx
+            for idx, time_value in enumerate(data.time_values)
+        }
+        camera_to_idx = {
+            _camera_key(camera): idx for idx, camera in enumerate(data.camera_order)
+        }
+
+        body_rotation = np.asarray(export["body_rotation"])
+        body_center = np.asarray(export["body_center"])
+        extrinsic_rotation = np.asarray(export["extrinsic_rotation"])
+        extrinsic_translation = np.asarray(export["extrinsic_translation"])
+        optimized_intrinsics = np.asarray(export["intrinsics"])
+
+        all_poses = [None] * len(self.img_list)
+        all_intrinsics = [None] * len(self.img_list)
+        for global_idx, meta in enumerate(self.img_meta):
+            time_value = meta["time_idx"]
+            time_idx = time_to_idx.get(time_value)
+            camera_idx = camera_to_idx.get(_camera_key(meta["camera"]))
+            if time_idx is None or camera_idx is None:
+                raise ValueError(
+                    f"[RigAware] cannot map frame {global_idx}: "
+                    f"time={time_value!r}, camera={meta['camera']!r}"
+                )
+
+            rb = body_rotation[time_idx]
+            cb = body_center[time_idx]
+            re = extrinsic_rotation[camera_idx]
+            te = extrinsic_translation[camera_idx]
+            pose = np.eye(4, dtype=np.float64)
+            pose[:3, :3] = rb @ re
+            pose[:3, 3] = cb + rb @ te
+            all_poses[global_idx] = pose
+
+            log_fx, log_fy, cx, cy = optimized_intrinsics[camera_idx]
+            intrinsic = np.eye(3, dtype=np.float64)
+            intrinsic[0, 0] = np.exp(log_fx)
+            intrinsic[1, 1] = np.exp(log_fy)
+            intrinsic[0, 2] = cx
+            intrinsic[1, 2] = cy
+            all_intrinsics[global_idx] = intrinsic
+
+        traj_camera = self._resolve_active_camera(self.traj_camera)
+        if traj_camera is None:
+            raise ValueError(
+                f"[MULTIVIEW ERROR] trajectory camera '{self.traj_camera}' was not found in "
+                f"{self.active_camera_order}"
+            )
+        print(
+            f"[RigAware] materialized optimized body trajectory for "
+            f"{len(data.time_values)} timesteps and {len(data.camera_order)} cameras"
+        )
         return all_poses, all_intrinsics, traj_camera
 
     def materialize_alignment_variant(self, variant_name, sim3_transforms):

@@ -12,6 +12,9 @@ Model:
   chunk_timesteps: 40
   overlap_timesteps: 20
   chunk_alignment_timesteps: 15
+  # Choose "continuous" or "non_continuous".
+  overlap_mode: continuous
+  non_continuous_dilation: 2
   chunk_batch_size: 2
 
   loop_chunk_size: 20

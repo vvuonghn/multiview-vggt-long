@@ -646,6 +646,265 @@ Thứ tự đề nghị:
 
 ---
 
+## Idea 10: Per-scene test-time optimization không cần training dataset
+
+### Tên method đề xuất
+`improve/per-scene-optimization`
+
+### Trạng thái triển khai
+
+Đã tích hợp phiên bản đầu tiên vào `rig_aware`:
+
+- constant-velocity loss cho body translation
+- relative-rotation smoothness cho body rotation
+- log-scale smoothness giữa các chunk kế tiếp
+- body pose correction prior quanh initialization của từng scene
+- logging RMSE của từng regularizer trong quá trình optimize
+- diagnostics cho correction cực đại/trung bình sau optimization
+- trajectory đầu ra được dựng trực tiếp từ optimized body pose và rig extrinsic;
+  không còn bỏ qua `body_center/body_rotation` rồi chỉ xuất pose đã warp bằng
+  chunk Sim(3)
+
+Các weight được bật trong `configs/multiview-waymo.yaml`, vì vậy cả Waymo và
+nuScenes chạy qua `run_overlap.sh` đều sử dụng per-scene regularization. VGGT
+không được update weight; optimizer chỉ xử lý các biến hình học của scene.
+
+Phiên bản tiếp theo đã bổ sung Multi-Scale Relative Pose Consistency (MRPC):
+
+- relative translation và rotation prior ở khoảng 1 frame
+- multi-scale relative pose prior ở khoảng 5, 10 và 20 frame
+- uncertainty scale tăng theo căn bậc hai của temporal distance
+- staged optimization theo thứ tự rotation, translation, joint refinement
+- freeze chunk scale trong cấu hình Waymo/nuScenes khi không có global loop edge
+
+Mục tiêu của MRPC là giữ improvement của RTE/RRE từ motion refinement nhưng
+không làm biến dạng global trajectory shape và ATE.
+
+### Mục tiêu
+
+Tối ưu riêng cho từng scene tại test time mà không fine-tune weight của VGGT và
+không cần một tập training lớn. Khi chuyển sang scene mới, các biến tối ưu được
+khởi tạo lại từ đầu và nghiệm của scene trước không được tái sử dụng.
+
+Đây nên được gọi chính xác là **structured per-scene test-time optimization**.
+Các biến tối ưu có ý nghĩa hình học rõ ràng, thay vì dùng một latent vector trừu
+tượng không có decoder đã được train.
+
+### Các tham số tối ưu theo scene
+
+Theo từng chunk:
+
+- hiệu chỉnh log-scale `delta_log_scale`
+- hiệu chỉnh rotation `delta_rotation` có 3 bậc tự do
+- hiệu chỉnh translation `delta_translation` có 3 bậc tự do
+- tùy chọn depth log-scale và depth bias
+
+Theo từng timestep:
+
+- body rotation
+- body center hoặc translation
+- tùy chọn pose residual nhỏ quanh pose khởi tạo
+
+Theo camera rig:
+
+- camera extrinsic, chỉ mở khi calibration ban đầu chưa đủ chính xác
+- giữ reference camera cố định để loại gauge freedom
+
+VGGT được freeze hoàn toàn. Chỉ các biến của scene ở trên được cập nhật bằng
+gradient descent hoặc một optimizer hình học phù hợp.
+
+### Loss tự giám sát đề xuất
+
+Tổng loss:
+
+```text
+L = lambda_overlap  * L_overlap_point
+  + lambda_pose     * L_shared_pose
+  + lambda_rig      * L_rig
+  + lambda_velocity * L_velocity
+  + lambda_rotation * L_rotation_smoothness
+  + lambda_scale    * L_scale_smoothness
+  + lambda_prior    * L_correction_prior
+```
+
+Trong đó:
+
+- `L_overlap_point`: point prediction của cùng một frame trong hai chunk phải
+  trùng nhau sau khi đưa về cùng hệ tọa độ.
+- `L_shared_pose`: pose của shared frame phải nhất quán giữa các chunk.
+- `L_rig`: giữ quan hệ tương đối giữa các camera của rig.
+- `L_velocity`: hạn chế thay đổi vận tốc translation đột ngột giữa ba timestep
+  liên tiếp.
+- `L_rotation_smoothness`: hạn chế angular velocity thay đổi bất thường.
+- `L_scale_smoothness`: hạn chế log-scale nhảy mạnh giữa hai chunk kế tiếp.
+- `L_correction_prior`: giữ correction gần zero để tránh optimizer tạo ra nghiệm
+  hình học giả chỉ nhằm giảm consistency loss.
+
+Motion prior dạng constant velocity có thể viết:
+
+```text
+L_velocity = sum_t robust(
+    (C[t+1] - C[t]) - (C[t] - C[t-1])
+)
+```
+
+Scale smoothness:
+
+```text
+L_scale = sum_k (log_scale[k+1] - log_scale[k])^2
+```
+
+Các loss motion cần robust loss và weight vừa phải vì xe có thể đổi hướng,
+phanh hoặc tăng tốc thật. Không được ép trajectory thành chuyển động đều tuyệt
+đối.
+
+### Quan hệ với code hiện tại
+
+`rig_aware` hiện đã tối ưu nhiều biến tương tự:
+
+- Sim(3) của chunk
+- body pose theo timestep
+- camera extrinsic
+- point consistency và rig consistency
+
+Vì vậy bước triển khai đầu tiên không cần tạo một neural network mới. Nên mở
+rộng optimizer hiện tại bằng:
+
+1. translation velocity/acceleration loss
+2. rotation smoothness loss
+3. chunk scale smoothness loss
+4. correction prior cho Sim(3), body pose và extrinsic
+5. logging riêng từng thành phần loss trước và sau optimization
+
+### Ưu điểm
+
+- không cần ground truth
+- không cần training dataset lớn
+- không làm VGGT quên kiến thức pretrained
+- tận dụng trực tiếp shared frame giữa continuous hoặc sparse-overlap chunk
+- dễ ablation từng loss
+- có thể chạy độc lập cho Waymo và nuScenes
+
+### Rủi ro
+
+- tăng runtime trên mỗi scene
+- dễ overfit consistency loss nếu correction prior quá yếu
+- motion prior quá mạnh có thể làm sai các đoạn rẽ hoặc tăng tốc
+- dynamic object có thể kéo point consistency về nghiệm sai
+- vẫn cần initialization Sim(3) đủ tốt
+
+### Ablation bắt buộc
+
+Chạy lần lượt trên cùng một scene và cùng initialization:
+
+1. rig-aware hiện tại
+2. rig-aware + scale smoothness
+3. rig-aware + motion smoothness
+4. rig-aware + correction prior
+5. toàn bộ per-scene optimization
+
+Ngoài metric chuẩn, cần ghi:
+
+- thời gian optimization
+- loss từng thành phần trước và sau optimize
+- scale của từng chunk
+- translation và rotation correction trung bình/lớn nhất
+- RPE riêng tại boundary giữa các chunk
+- số point correspondence hợp lệ
+
+### Tiêu chí an toàn
+
+Nếu correction quá lớn nhưng metric consistency giảm, nghiệm có thể đã overfit.
+Cần đặt ngưỡng cảnh báo cho:
+
+- `abs(delta_log_scale)`
+- độ lớn translation correction
+- góc rotation correction
+- thay đổi camera extrinsic so với calibration ban đầu
+
+---
+
+## Idea 11: Per-scene latent adaptation có pre-training
+
+### Tên method đề xuất
+`improve/pretrained-scene-latent`
+
+### Mục tiêu
+
+Train offline một correction network hoặc decoder nhỏ trên nhiều scene. Tại test
+time, freeze VGGT và correction network, sau đó chỉ tối ưu `scene latent` hoặc
+`chunk latent` của scene hiện tại.
+
+Ví dụ kiến trúc:
+
+```text
+VGGT feature + scene latent + chunk latent
+                    |
+             correction network
+                    |
+     pose/depth/scale correction có cấu trúc
+```
+
+### Training signal
+
+Có thể dùng consistency không cần ground truth:
+
+- cùng một global frame xuất hiện trong nhiều chunk context
+- continuous chunk và sparse-overlap chunk
+- random temporal context
+- các prediction sau khi transform về cùng hệ tọa độ phải nhất quán
+
+Nếu có ground truth pose/depth, có thể bổ sung supervised loss nhưng phải giữ
+test scene hoàn toàn tách khỏi training scene.
+
+### Test time
+
+Với mỗi scene mới:
+
+1. chạy VGGT và correction network
+2. khởi tạo latent bằng zero hoặc latent trung bình
+3. freeze toàn bộ network
+4. chỉ optimize latent bằng consistency, rig và motion loss
+5. discard latent sau khi xử lý xong scene
+
+### Khi nào mới nên triển khai
+
+Chỉ làm sau khi `improve/per-scene-optimization` chứng minh được các loss mới cải
+thiện ổn định. Có thể dùng nghiệm của structured per-scene optimization làm
+pseudo-ground-truth để train correction network.
+
+Không nên làm hướng này trước vì:
+
+- cần train/validation/test split rõ ràng
+- cần thiết kế decoder hoặc correction head
+- khó phân biệt improvement đến từ loss hay training distribution
+- có nguy cơ overfit Waymo và giảm khả năng generalize sang nuScenes
+- chi phí triển khai và benchmark cao hơn
+
+### Roadmap quyết định
+
+```text
+Phase 1: Structured per-scene test-time optimization
+         -> kiểm chứng constraint và loss
+
+Phase 2: Lấy nghiệm tốt của Phase 1 làm pseudo-label
+         -> train correction network trên nhiều scene
+
+Phase 3: Test time chỉ chạy correction network hoặc optimize latent nhỏ
+         -> giảm runtime và tăng khả năng khởi tạo
+```
+
+### Kết luận lựa chọn
+
+Ưu tiên triển khai `improve/per-scene-optimization` trước. Phiên bản này phù hợp
+với code hiện tại, không cần dataset lớn và cho phép xác định trực tiếp motion,
+scale và correction prior có thật sự cải thiện reconstruction hay không.
+
+Chỉ chuyển sang `improve/pretrained-scene-latent` khi Phase 1 đã cải thiện ổn
+định trên nhiều scene nhưng bị giới hạn bởi parameterization hoặc runtime.
+
+---
+
 ## Bảng theo dõi experiment
 
 | Experiment | Ideas | Main change | ATE | RTE | RRE | Acc | Comp | Chamfer | Notes |
@@ -664,6 +923,8 @@ Thứ tự đề nghị:
 | exp_11 | idea 1 + 3 | combo |  |  |  |  |  |  |  |
 | exp_12 | idea 1 + 2 + 4 | combo |  |  |  |  |  |  |  |
 | exp_13 | best combo | final candidate |  |  |  |  |  |  |  |
+| exp_14 | idea 10 | per-scene test-time optimization |  |  |  |  |  |  |  |
+| exp_15 | idea 11 | pretrained scene latent |  |  |  |  |  |  | chỉ chạy sau khi idea 10 có kết quả tốt |
 
 ---
 

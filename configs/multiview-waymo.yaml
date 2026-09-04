@@ -9,8 +9,12 @@ Model:
   # The script multiplies by the number of selected cameras.
   chunk_timesteps: 12
   overlap_timesteps: 6
-  chunk_alignment_timesteps: 4
-  chunk_batch_size: 2
+  chunk_alignment_timesteps: 6
+  # Keep the continuous chunking strategy from feature/main-waymo-nuscenes.
+  # Test-time scene optimization is applied after regular chunk alignment.
+  overlap_mode: continuous
+  non_continuous_dilation: 2
+  chunk_batch_size: 1
   pad_to_largest_canvas: True
   # Loop detection uses only --loop_camera in multiview-vggt-long.py.
   loop_chunk_size: 20
@@ -35,6 +39,13 @@ Model:
     learning_rate: 0.02
     optimize_extrinsic: true
     optimize_intrinsic: false
+    # Optimize rotation first, translation second, then refine them jointly.
+    # Scale stays at the Sim(3) initialization unless global loop evidence exists.
+    optimize_chunk_scale: false
+    staged_optimization: true
+    rotation_iteration_ratio: 0.25
+    translation_iteration_ratio: 0.35
+    translation_learning_rate_scale: 0.7
     point_edges_per_pair: 20000
     reproj_points_per_frame: 256
     lambda_rig_position: 0.5
@@ -45,5 +56,24 @@ Model:
     lambda_relative_rotation: 1.0
     lambda_point: 1.0
     lambda_reproj: 0.0
+    # Per-scene test-time optimization; VGGT weights stay frozen.
+    lambda_body_prior: 0.10
+    lambda_velocity: 0.05
+    lambda_rotation_smoothness: 0.05
+    # Keep the per-chunk scale correction from Sim(3) unless a verified global
+    # loop/metric constraint is available. Equalizing scales hurt global ATE.
+    lambda_scale_smoothness: 0.0
+    # Preserve both local motion and long-range trajectory shape around the
+    # best Sim(3) initialization while geometry/rig losses estimate corrections.
+    lambda_relative_pose_local: 0.10
+    lambda_relative_pose_multiscale: 0.05
+    relative_pose_deltas: [1, 5, 10, 20]
+    sigma_body_translation: 1.0
+    sigma_body_rotation: 0.1
+    sigma_velocity: 0.5
+    sigma_rotation_velocity: 0.05
+    sigma_scale_smoothness: 0.05
+    sigma_relative_pose_translation: 0.10
+    sigma_relative_pose_rotation: 0.03
   delete_temp_files: True
   image_resolution: [1920,1280]

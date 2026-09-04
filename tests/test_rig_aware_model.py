@@ -14,7 +14,7 @@ def _empty(shape, dtype=np.float64):
     return np.empty(shape, dtype=dtype)
 
 
-def _make_data(chunk_count=1):
+def _make_data(chunk_count=1, time_count=1):
     identity = np.eye(3, dtype=np.float64)
     return SimpleNamespace(
         camera_order=["FRONT", "SIDE"],
@@ -49,8 +49,8 @@ def _make_data(chunk_count=1):
         log_scale_init=np.zeros(chunk_count, dtype=np.float64),
         chunk_rotvec_init=np.zeros((chunk_count, 3), dtype=np.float64),
         chunk_translation_init=np.zeros((chunk_count, 3), dtype=np.float64),
-        body_rotvec_init=np.zeros((1, 3), dtype=np.float64),
-        body_center_init=np.zeros((1, 3), dtype=np.float64),
+        body_rotvec_init=np.zeros((time_count, 3), dtype=np.float64),
+        body_center_init=np.zeros((time_count, 3), dtype=np.float64),
         extrinsic_rotvec_init=np.zeros((2, 3), dtype=np.float64),
         extrinsic_translation_init=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
     )
@@ -109,6 +109,66 @@ class RigAwareModelTest(unittest.TestCase):
         self.assertLess(loop["loop_scale_rmse"].item(), 1e-10)
         self.assertLess(loop["loop_rotation_rmse"].item(), 1e-10)
         self.assertLess(loop["loop_translation_rmse"].item(), 1e-10)
+
+    def test_constant_body_motion_has_zero_smoothness(self):
+        data = _make_data(time_count=5)
+        data.body_center_init[:, 0] = np.arange(5, dtype=np.float64)
+        data.body_rotvec_init[:, 2] = 0.05 * np.arange(5, dtype=np.float64)
+
+        smooth = _make_model(data).trajectory_smoothness_loss()
+
+        self.assertLess(smooth["velocity_rmse"].item(), 1e-10)
+        self.assertLess(smooth["rotation_smoothness_rmse"].item(), 1e-8)
+
+    def test_body_motion_jump_is_penalized(self):
+        data = _make_data(time_count=5)
+        data.body_center_init[:, 0] = np.array([0.0, 1.0, 2.0, 5.0, 6.0])
+        data.body_rotvec_init[:, 2] = np.array([0.0, 0.05, 0.10, 0.35, 0.40])
+
+        smooth = _make_model(data).trajectory_smoothness_loss()
+
+        self.assertGreater(smooth["velocity"].item(), 0.0)
+        self.assertGreater(smooth["rotation_smoothness"].item(), 0.0)
+
+    def test_scale_jump_is_penalized(self):
+        data = _make_data(chunk_count=3)
+        model = _make_model(data)
+        self.assertLess(model.scale_smoothness_loss()["scale_smoothness_rmse"].item(), 1e-10)
+
+        with torch.no_grad():
+            model.chunk_log_scale[1] = math.log(1.2)
+            model.chunk_log_scale[2] = math.log(0.8)
+        self.assertGreater(model.scale_smoothness_loss()["scale_smoothness"].item(), 0.0)
+
+    def test_body_prior_is_around_per_scene_initialization(self):
+        model = _make_model(_make_data(time_count=3))
+        self.assertLess(model.prior_loss()["body_prior"].item(), 1e-10)
+
+        with torch.no_grad():
+            model.body_center[1, 0] += 0.2
+            model.body_rotvec[2, 1] += 0.05
+        self.assertGreater(model.prior_loss()["body_prior"].item(), 0.0)
+
+    def test_multiscale_relative_pose_prior_preserves_initial_shape(self):
+        data = _make_data(time_count=25)
+        data.body_center_init[:, 0] = np.arange(25, dtype=np.float64) * 0.2
+        data.body_rotvec_init[:, 2] = np.arange(25, dtype=np.float64) * 0.01
+        model = _make_model(data)
+
+        initial = model.relative_pose_prior_loss()
+        self.assertLess(initial["relative_pose_local_translation_rmse"].item(), 1e-10)
+        self.assertLess(initial["relative_pose_local_rotation_rmse"].item(), 1e-8)
+        self.assertLess(initial["relative_pose_multiscale_translation_rmse"].item(), 1e-10)
+        self.assertLess(initial["relative_pose_multiscale_rotation_rmse"].item(), 1e-8)
+
+        with torch.no_grad():
+            model.body_center[12, 1] += 0.1
+            model.body_rotvec[12, 0] += 0.03
+        perturbed = model.relative_pose_prior_loss()
+        self.assertGreater(perturbed["relative_pose_local_translation"].item(), 0.0)
+        self.assertGreater(perturbed["relative_pose_local_rotation"].item(), 0.0)
+        self.assertGreater(perturbed["relative_pose_multiscale_translation"].item(), 0.0)
+        self.assertGreater(perturbed["relative_pose_multiscale_rotation"].item(), 0.0)
 
 
 if __name__ == "__main__":

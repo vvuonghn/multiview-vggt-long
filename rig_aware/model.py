@@ -55,6 +55,14 @@ class RigAwareJointModel(torch.nn.Module):
             torch.as_tensor(data.chunk_translation_init, dtype=dtype, device=device).clone(),
         )
         self.register_buffer(
+            "body_rotvec_prior",
+            torch.as_tensor(data.body_rotvec_init, dtype=dtype, device=device).clone(),
+        )
+        self.register_buffer(
+            "body_center_prior",
+            torch.as_tensor(data.body_center_init, dtype=dtype, device=device).clone(),
+        )
+        self.register_buffer(
             "extrinsic_rotvec_prior",
             torch.as_tensor(data.extrinsic_rotvec_init, dtype=dtype, device=device).clone(),
         )
@@ -330,6 +338,132 @@ class RigAwareJointModel(torch.nn.Module):
             "loop_scale_rmse": torch.sqrt(scale_sq.mean().clamp_min(0.0)),
         }
 
+    def trajectory_smoothness_loss(self):
+        """Robust constant-velocity priors for per-scene body poses."""
+        body_rotation, body_center, _, _ = self.rig()
+        zero = torch.zeros((), dtype=self.dtype, device=self.device)
+        if body_center.shape[0] < 3:
+            return {
+                "velocity": zero,
+                "rotation_smoothness": zero,
+                "velocity_rmse": zero,
+                "rotation_smoothness_rmse": zero,
+            }
+
+        velocity = body_center[1:] - body_center[:-1]
+        acceleration = velocity[1:] - velocity[:-1]
+        translation_sq = torch.sum(acceleration ** 2, dim=-1)
+
+        relative_rotation = body_rotation[:-1].transpose(-1, -2) @ body_rotation[1:]
+        angular_acceleration = so3_log(
+            relative_rotation[:-1].transpose(-1, -2) @ relative_rotation[1:]
+        )
+        rotation_sq = torch.sum(angular_acceleration ** 2, dim=-1)
+        return {
+            "velocity": self.robust_mean(
+                translation_sq, float(self.cfg["sigma_velocity"])
+            ),
+            "rotation_smoothness": self.robust_mean(
+                rotation_sq, float(self.cfg["sigma_rotation_velocity"])
+            ),
+            "velocity_rmse": torch.sqrt(translation_sq.mean().clamp_min(0.0)),
+            "rotation_smoothness_rmse": torch.sqrt(rotation_sq.mean().clamp_min(0.0)),
+        }
+
+    def scale_smoothness_loss(self):
+        """Discourage abrupt changes of absolute scale between adjacent chunks."""
+        log_scale, _, _ = self.sim3()
+        zero = torch.zeros((), dtype=self.dtype, device=self.device)
+        if log_scale.shape[0] < 2:
+            return {"scale_smoothness": zero, "scale_smoothness_rmse": zero}
+        delta = log_scale[1:] - log_scale[:-1]
+        squared = delta ** 2
+        return {
+            "scale_smoothness": self.robust_mean(
+                squared, float(self.cfg["sigma_scale_smoothness"])
+            ),
+            "scale_smoothness_rmse": torch.sqrt(squared.mean().clamp_min(0.0)),
+        }
+
+    def relative_pose_prior_loss(self):
+        """Preserve local and long-range trajectory shape around initialization."""
+        body_rotation, body_center, _, _ = self.rig()
+        prior_rotation = so3_exp(self.body_rotvec_prior)
+        time_count = body_center.shape[0]
+        configured = self.cfg.get("relative_pose_deltas", [1, 5, 10, 20])
+        deltas = sorted({int(delta) for delta in configured if int(delta) > 0})
+        zero = torch.zeros((), dtype=self.dtype, device=self.device)
+
+        local_translation_losses = []
+        local_rotation_losses = []
+        multiscale_translation_losses = []
+        multiscale_rotation_losses = []
+        local_translation_sq = []
+        local_rotation_sq = []
+        multiscale_translation_sq = []
+        multiscale_rotation_sq = []
+
+        for delta in deltas:
+            if delta >= time_count:
+                continue
+            optimized_displacement = body_center[delta:] - body_center[:-delta]
+            prior_displacement = self.body_center_prior[delta:] - self.body_center_prior[:-delta]
+            translation_sq = torch.sum(
+                (optimized_displacement - prior_displacement) ** 2, dim=-1
+            )
+
+            optimized_relative = (
+                body_rotation[:-delta].transpose(-1, -2) @ body_rotation[delta:]
+            )
+            prior_relative = (
+                prior_rotation[:-delta].transpose(-1, -2) @ prior_rotation[delta:]
+            )
+            rotation_residual = so3_log(
+                prior_relative.transpose(-1, -2) @ optimized_relative
+            )
+            rotation_sq = torch.sum(rotation_residual ** 2, dim=-1)
+
+            # Longer windows accumulate more uncertainty, so their robust scale
+            # grows with sqrt(delta) instead of over-constraining global shape.
+            window_scale = float(delta) ** 0.5
+            translation_loss = self.robust_mean(
+                translation_sq,
+                float(self.cfg["sigma_relative_pose_translation"]) * window_scale,
+            )
+            rotation_loss = self.robust_mean(
+                rotation_sq,
+                float(self.cfg["sigma_relative_pose_rotation"]) * window_scale,
+            )
+            if delta == 1:
+                local_translation_losses.append(translation_loss)
+                local_rotation_losses.append(rotation_loss)
+                local_translation_sq.append(translation_sq)
+                local_rotation_sq.append(rotation_sq)
+            else:
+                multiscale_translation_losses.append(translation_loss)
+                multiscale_rotation_losses.append(rotation_loss)
+                multiscale_translation_sq.append(translation_sq)
+                multiscale_rotation_sq.append(rotation_sq)
+
+        def mean_or_zero(values):
+            return torch.stack(values).mean() if values else zero
+
+        def rmse_or_zero(values):
+            if not values:
+                return zero
+            return torch.sqrt(torch.cat(values).mean().clamp_min(0.0))
+
+        return {
+            "relative_pose_local_translation": mean_or_zero(local_translation_losses),
+            "relative_pose_local_rotation": mean_or_zero(local_rotation_losses),
+            "relative_pose_multiscale_translation": mean_or_zero(multiscale_translation_losses),
+            "relative_pose_multiscale_rotation": mean_or_zero(multiscale_rotation_losses),
+            "relative_pose_local_translation_rmse": rmse_or_zero(local_translation_sq),
+            "relative_pose_local_rotation_rmse": rmse_or_zero(local_rotation_sq),
+            "relative_pose_multiscale_translation_rmse": rmse_or_zero(multiscale_translation_sq),
+            "relative_pose_multiscale_rotation_rmse": rmse_or_zero(multiscale_rotation_sq),
+        }
+
     def prior_loss(self):
         kappa = self.intrinsics()
         k_prior_sq = torch.sum((kappa - self.intrinsic_prior) ** 2, dim=-1)
@@ -338,6 +472,11 @@ class RigAwareJointModel(torch.nn.Module):
         chunk_scale_sq = (log_scale - self.chunk_log_scale_prior) ** 2
         chunk_rot_sq = torch.sum((self.chunk_rotvec - self.chunk_rotvec_prior) ** 2, dim=-1)
         chunk_trans_sq = torch.sum((chunk_translation - self.chunk_translation_prior) ** 2, dim=-1)
+        body_rotation, body_center, _, _ = self.rig()
+        body_rotation_prior = so3_exp(self.body_rotvec_prior)
+        body_rot_res = so3_log(body_rotation_prior.transpose(-1, -2) @ body_rotation)
+        body_rot_sq = torch.sum(body_rot_res ** 2, dim=-1)
+        body_trans_sq = torch.sum((body_center - self.body_center_prior) ** 2, dim=-1)
         extrinsic_rotation_prior = so3_exp(self.extrinsic_rotvec_prior)
         extr_rot_res = so3_log(extrinsic_rotation_prior.transpose(-1, -2) @ extrinsic_rotation)
         extr_rot_sq = torch.sum(extr_rot_res ** 2, dim=-1) / (
@@ -355,6 +494,10 @@ class RigAwareJointModel(torch.nn.Module):
                 + chunk_rot_sq / (float(self.cfg["sigma_chunk_rotation"]) ** 2)
                 + chunk_trans_sq / (float(self.cfg["sigma_chunk_translation"]) ** 2)
             ).mean(),
+            "body_prior": (
+                body_rot_sq / (float(self.cfg["sigma_body_rotation"]) ** 2)
+                + body_trans_sq / (float(self.cfg["sigma_body_translation"]) ** 2)
+            ).mean(),
         }
 
     def forward(self):
@@ -365,6 +508,9 @@ class RigAwareJointModel(torch.nn.Module):
         losses.update(self.point_loss())
         losses.update(self.reprojection_loss())
         losses.update(self.loop_loss())
+        losses.update(self.trajectory_smoothness_loss())
+        losses.update(self.scale_smoothness_loss())
+        losses.update(self.relative_pose_prior_loss())
         losses.update(self.prior_loss())
         total = (
             float(self.cfg["lambda_rig_position"]) * losses["rig_position"]
@@ -379,6 +525,18 @@ class RigAwareJointModel(torch.nn.Module):
                 losses["loop_translation"] + losses["loop_rotation"] + losses["loop_scale"]
             )
             + float(self.cfg["lambda_chunk_prior"]) * losses["chunk_prior"]
+            + float(self.cfg["lambda_body_prior"]) * losses["body_prior"]
+            + float(self.cfg["lambda_velocity"]) * losses["velocity"]
+            + float(self.cfg["lambda_rotation_smoothness"]) * losses["rotation_smoothness"]
+            + float(self.cfg["lambda_scale_smoothness"]) * losses["scale_smoothness"]
+            + float(self.cfg["lambda_relative_pose_local"]) * (
+                losses["relative_pose_local_translation"]
+                + losses["relative_pose_local_rotation"]
+            )
+            + float(self.cfg["lambda_relative_pose_multiscale"]) * (
+                losses["relative_pose_multiscale_translation"]
+                + losses["relative_pose_multiscale_rotation"]
+            )
             + float(self.cfg["lambda_extrinsic_rotation_prior"]) * losses["extrinsic_rotation_prior"]
             + float(self.cfg["lambda_intrinsic_prior"]) * losses["intrinsic_prior"]
             + float(self.cfg["lambda_extrinsic_prior"]) * losses["extrinsic_prior"]
