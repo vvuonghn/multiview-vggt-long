@@ -20,3 +20,9 @@ echo "========== nuScenes: continuous baseline + TSO =========="
 bash run_nuscenes.sh
 
 echo "========== All continuous + TSO experiments completed =========="
+
+
+if [[ -n "${SLURM_JOB_ID:-}" ]]; then
+    echo "Cancelling Slurm job ${SLURM_JOB_ID}"
+    scancel "${SLURM_JOB_ID}"
+fi
