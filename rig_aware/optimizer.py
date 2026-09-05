@@ -141,7 +141,8 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
         "[RigAware] Joint optimization: "
         f"{len(data.obs_chunk)} pose obs, {len(data.point_chunk_a)} point edges, "
         f"{len(data.rig_rel_chunk)} relative rig edges, {len(data.reproj_chunk)} reproj obs, "
-        f"{len(data.loop_chunk_a)} loop edges, device={device}"
+        f"{len(data.loop_chunk_a)} loop edges, {len(data.pose_graph_time_a)} pose-graph edges, "
+        f"device={device}"
     )
     print(
         "[RigAware] init "
@@ -187,7 +188,12 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
         for phase_itr in range(phase_iterations):
             optimizer.zero_grad(set_to_none=True)
             losses = model()
-            losses["total"].backward()
+            objective = (
+                model.rotation_objective(losses)
+                if phase_name == "rotation"
+                else losses["total"]
+            )
+            objective.backward()
             torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=10.0)
             optimizer.step()
 
@@ -195,7 +201,11 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
             row["iteration"] = global_iteration
             row["phase"] = phase_name
             history.append(row)
-            scheduler.step(row["total"])
+            scheduler.step(
+                float(objective.detach().cpu())
+                if phase_name == "rotation"
+                else row["total"]
+            )
             if row["total"] < best_total:
                 best_total = row["total"]
                 best_metrics = deepcopy(row)
@@ -230,6 +240,8 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
                     f"rel_local_r={row.get('relative_pose_local_rotation_rmse', 0.0):.6g} "
                     f"rel_multi_t={row.get('relative_pose_multiscale_translation_rmse', 0.0):.6g} "
                     f"rel_multi_r={row.get('relative_pose_multiscale_rotation_rmse', 0.0):.6g} "
+                    f"graph_t={row.get('pose_graph_translation_rmse', 0.0):.6g} "
+                    f"graph_r={row.get('pose_graph_rotation_rmse', 0.0):.6g} "
                     f"reproj_rmse={row['reprojection_rmse']:.6g}"
                 )
 
@@ -260,9 +272,13 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
         "num_pairwise_point_edges": int(len(data.point_chunk_a)),
         "num_reprojection_observations": int(len(data.reproj_chunk)),
         "num_loop_constraints": int(len(data.loop_chunk_a)),
+        "num_pose_graph_constraints": int(len(data.pose_graph_time_a)),
         "camera_order": data.camera_order,
         "reference_camera": data.reference_camera,
-        "body_initialization": "latest_reference_camera_observation",
+        "body_initialization": {
+            "translation": "confidence_weighted_robust_multicamera_irls",
+            "rotation": cfg.get("body_rotation_initialization", "robust_multicamera"),
+        },
         "optimize_extrinsic": bool(cfg.get("optimize_extrinsic", True)),
         "optimize_intrinsic": bool(cfg.get("optimize_intrinsic", False)),
         "per_scene_regularization": {
@@ -272,7 +288,15 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
             "lambda_scale_smoothness": float(cfg["lambda_scale_smoothness"]),
             "lambda_relative_pose_local": float(cfg["lambda_relative_pose_local"]),
             "lambda_relative_pose_multiscale": float(cfg["lambda_relative_pose_multiscale"]),
+            "lambda_pose_graph": float(cfg["lambda_pose_graph"]),
+            "lambda_pose_graph_translation": float(
+                cfg.get("lambda_pose_graph_translation", cfg["lambda_pose_graph"])
+            ),
+            "lambda_pose_graph_rotation": float(
+                cfg.get("lambda_pose_graph_rotation", cfg["lambda_pose_graph"])
+            ),
             "relative_pose_deltas": [int(v) for v in cfg["relative_pose_deltas"]],
+            "pose_graph_deltas": [int(v) for v in cfg["pose_graph_deltas"]],
             "staged_optimization": bool(cfg["staged_optimization"]),
             "optimize_chunk_scale": bool(cfg["optimize_chunk_scale"]),
         },

@@ -47,6 +47,11 @@ class RigAwareData:
     body_center_init: np.ndarray
     extrinsic_rotvec_init: np.ndarray
     extrinsic_translation_init: np.ndarray
+    pose_graph_time_a: np.ndarray
+    pose_graph_time_b: np.ndarray
+    pose_graph_rotation: np.ndarray
+    pose_graph_translation: np.ndarray
+    pose_graph_weight: np.ndarray
 
 
 def _rotation_average(rotations):
@@ -59,6 +64,141 @@ def _rotation_average(rotations):
         u[:, -1] *= -1.0
         out = u @ vt
     return out
+
+
+def _weighted_rotation_average(rotations, weights):
+    """Project a weighted matrix average back to SO(3)."""
+    rotations = np.asarray(rotations, dtype=np.float64)
+    if len(rotations) == 0:
+        return np.eye(3, dtype=np.float64)
+    weights = np.maximum(np.asarray(weights, dtype=np.float64), 1e-12)
+    mat = np.einsum("n,nij->ij", weights, rotations) / np.sum(weights)
+    u, _, vt = np.linalg.svd(mat)
+    out = u @ vt
+    if np.linalg.det(out) < 0:
+        u[:, -1] *= -1.0
+        out = u @ vt
+    return out
+
+
+def _robust_pose_average(
+    rotations,
+    centers,
+    weights=None,
+    rotation_sigma=0.10,
+    translation_sigma=0.50,
+    iterations=5,
+):
+    """IRLS consensus pose used for multi-camera body initialization."""
+    rotations = np.asarray(rotations, dtype=np.float64)
+    centers = np.asarray(centers, dtype=np.float64)
+    if len(rotations) == 0:
+        return np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64), np.empty(0)
+    base = np.ones(len(rotations), dtype=np.float64) if weights is None else np.asarray(weights, dtype=np.float64)
+    base = np.maximum(base, 1e-6)
+    current_weights = base.copy()
+    rotation = _weighted_rotation_average(rotations, current_weights)
+    center = np.average(centers, axis=0, weights=current_weights)
+    for _ in range(max(int(iterations), 1)):
+        rotation_residual = Rotation.from_matrix(rotation.T[None] @ rotations).magnitude()
+        translation_residual = np.linalg.norm(centers - center, axis=-1)
+        normalized_sq = (
+            (rotation_residual / max(float(rotation_sigma), 1e-6)) ** 2
+            + (translation_residual / max(float(translation_sigma), 1e-6)) ** 2
+        )
+        current_weights = base / (1.0 + normalized_sq)
+        if np.sum(current_weights) <= 1e-12:
+            current_weights = base.copy()
+        rotation = _weighted_rotation_average(rotations, current_weights)
+        center = np.average(centers, axis=0, weights=current_weights)
+    return rotation, center, current_weights
+
+
+def _observation_confidence(data, local_idx):
+    confidence = data.get("world_points_conf")
+    if confidence is None or local_idx >= len(confidence):
+        return 1.0
+    values = np.asarray(confidence[local_idx], dtype=np.float64)
+    values = values[np.isfinite(values) & (values > 0)]
+    if values.size == 0:
+        return 1e-3
+    return max(float(np.median(values)), 1e-3)
+
+
+def _body_pose_candidate(observation, extrinsic_rotation, extrinsic_translation):
+    re = extrinsic_rotation[observation["camera_idx"]]
+    te = extrinsic_translation[observation["camera_idx"]]
+    rotation = observation["global_rotation_init"] @ re.T
+    center = observation["global_center_init"] - rotation @ te
+    return rotation, center
+
+
+def _build_pose_graph_edges(observations, extrinsic_rotation, extrinsic_translation, cfg):
+    """Build robust relative SE(3) measurements from independent camera tracks."""
+    deltas = sorted({int(v) for v in cfg.get("pose_graph_deltas", [1, 5, 10, 20]) if int(v) > 0})
+    grouped_tracks = {}
+    for observation in observations:
+        grouped_tracks.setdefault(
+            (observation["chunk_idx"], observation["camera_idx"]), {}
+        )[observation["time_idx"]] = observation
+
+    candidates = {}
+    for track in grouped_tracks.values():
+        for time_a, observation_a in track.items():
+            for delta in deltas:
+                time_b = time_a + delta
+                observation_b = track.get(time_b)
+                if observation_b is None:
+                    continue
+                rotation_a, center_a = _body_pose_candidate(
+                    observation_a, extrinsic_rotation, extrinsic_translation
+                )
+                rotation_b, center_b = _body_pose_candidate(
+                    observation_b, extrinsic_rotation, extrinsic_translation
+                )
+                candidates.setdefault((time_a, time_b), []).append(
+                    (
+                        rotation_a.T @ rotation_b,
+                        rotation_a.T @ (center_b - center_a),
+                        np.sqrt(observation_a.get("confidence", 1.0) * observation_b.get("confidence", 1.0)),
+                    )
+                )
+
+    output = []
+    for (time_a, time_b), measurements in sorted(candidates.items()):
+        rotations = np.stack([value[0] for value in measurements])
+        translations = np.stack([value[1] for value in measurements])
+        weights = np.asarray([value[2] for value in measurements], dtype=np.float64)
+        delta_scale = float(time_b - time_a) ** 0.5
+        rotation, translation, robust_weights = _robust_pose_average(
+            rotations,
+            translations,
+            weights,
+            float(cfg.get("pose_graph_consensus_rotation_sigma", 0.05)) * delta_scale,
+            float(cfg.get("pose_graph_consensus_translation_sigma", 0.25)) * delta_scale,
+            int(cfg.get("robust_init_iterations", 5)),
+        )
+        agreement = float(np.sum(robust_weights) / (np.sum(weights) + 1e-12))
+        support = min(1.0, len(measurements) / max(float(cfg.get("pose_graph_full_support", 3)), 1.0))
+        output.append((time_a, time_b, rotation, translation, max(float(np.mean(weights)) * agreement * support, 1e-4)))
+
+    if not output:
+        return (
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            np.empty((0, 3, 3), dtype=np.float64),
+            np.empty((0, 3), dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+        )
+    edge_weight = np.asarray([value[4] for value in output], dtype=np.float64)
+    edge_weight /= np.mean(edge_weight) + 1e-12
+    return (
+        np.asarray([value[0] for value in output], dtype=np.int64),
+        np.asarray([value[1] for value in output], dtype=np.int64),
+        np.stack([value[2] for value in output]),
+        np.stack([value[3] for value in output]),
+        edge_weight,
+    )
 
 
 def _median_intrinsics(observations, camera_count):
@@ -244,6 +384,7 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
                     "rotation": c2w[:3, :3],
                     "center": c2w[:3, 3],
                     "intrinsic": None if intrinsics is None else np.asarray(intrinsics[local_idx], dtype=np.float64),
+                    "confidence": _observation_confidence(data, local_idx),
                 }
             )
 
@@ -287,38 +428,38 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
 
     body_rs, body_cs = [], []
     for time_idx in range(time_count):
-        # Match the trajectory materialization policy used by the Sim(3)
-        # baseline: an overlapping global frame is overwritten by the newest
-        # chunk.  Starting the body latent from an all-camera/all-chunk median
-        # changes the trajectory before optimization and can make ATE worse
-        # even when the learned correction itself is tiny.
-        reference_observations = [
-            obs
-            for obs in observations
-            if obs["time_idx"] == time_idx and obs["camera_idx"] == ref_idx
-        ]
-        if reference_observations:
-            reference = max(reference_observations, key=lambda obs: obs["chunk_idx"])
-            re = extr_r[ref_idx]
-            te = extr_t[ref_idx]
-            rb = reference["global_rotation_init"] @ re.T
-            cb = reference["global_center_init"] - rb @ te
-            body_rs.append(rb)
-            body_cs.append(cb)
-            continue
-
         cand_r, cand_c = [], []
+        cand_w = []
         for obs in observations:
             if obs["time_idx"] != time_idx:
                 continue
-            re = extr_r[obs["camera_idx"]]
-            te = extr_t[obs["camera_idx"]]
-            rb = obs["global_rotation_init"] @ re.T
-            cb = obs["global_center_init"] - rb @ te
+            rb, cb = _body_pose_candidate(obs, extr_r, extr_t)
             cand_r.append(rb)
             cand_c.append(cb)
-        body_rs.append(_rotation_average(cand_r))
-        body_cs.append(np.median(np.stack(cand_c, axis=0), axis=0) if cand_c else np.zeros(3, dtype=np.float64))
+            cand_w.append(obs["confidence"])
+        rb, cb, _ = _robust_pose_average(
+            cand_r,
+            cand_c,
+            cand_w,
+            float(cfg.get("robust_init_rotation_sigma", 0.10)),
+            float(cfg.get("robust_init_translation_sigma", 0.50)),
+            int(cfg.get("robust_init_iterations", 5)),
+        )
+        if cfg.get("body_rotation_initialization", "robust_multicamera") == "reference_camera":
+            reference_observations = [
+                obs
+                for obs in observations
+                if obs["time_idx"] == time_idx and obs["camera_idx"] == ref_idx
+            ]
+            if reference_observations:
+                latest_reference = max(
+                    reference_observations, key=lambda obs: obs["chunk_idx"]
+                )
+                rb, _ = _body_pose_candidate(latest_reference, extr_r, extr_t)
+        body_rs.append(rb)
+        body_cs.append(cb)
+
+    pose_graph = _build_pose_graph_edges(observations, extr_r, extr_t, cfg)
 
     relative_rig = _build_relative_rig_edges(observations, ref_idx)
 
@@ -426,4 +567,9 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
         body_center_init=np.stack(body_cs, axis=0),
         extrinsic_rotvec_init=Rotation.from_matrix(np.stack(extr_r)).as_rotvec(),
         extrinsic_translation_init=np.stack(extr_t, axis=0),
+        pose_graph_time_a=pose_graph[0],
+        pose_graph_time_b=pose_graph[1],
+        pose_graph_rotation=pose_graph[2],
+        pose_graph_translation=pose_graph[3],
+        pose_graph_weight=pose_graph[4],
     )

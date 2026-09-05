@@ -87,8 +87,11 @@ class RigAwareJointModel(torch.nn.Module):
             "reproj_camera",
             "loop_chunk_a",
             "loop_chunk_b",
+            "pose_graph_time_a",
+            "pose_graph_time_b",
         ):
-            self.register_buffer(name, torch.as_tensor(getattr(data, name), dtype=torch.long, device=device))
+            value = getattr(data, name, [])
+            self.register_buffer(name, torch.as_tensor(value, dtype=torch.long, device=device))
         for name in (
             "obs_rotation",
             "obs_center",
@@ -104,8 +107,12 @@ class RigAwareJointModel(torch.nn.Module):
             "loop_log_scale",
             "loop_rotvec",
             "loop_translation",
+            "pose_graph_rotation",
+            "pose_graph_translation",
+            "pose_graph_weight",
         ):
-            self.register_buffer(name, torch.as_tensor(getattr(data, name), dtype=dtype, device=device))
+            value = getattr(data, name, [])
+            self.register_buffer(name, torch.as_tensor(value, dtype=dtype, device=device))
 
     def sim3(self):
         chunk_count = self.chunk_log_scale.shape[0]
@@ -385,6 +392,50 @@ class RigAwareJointModel(torch.nn.Module):
             "scale_smoothness_rmse": torch.sqrt(squared.mean().clamp_min(0.0)),
         }
 
+    def pose_graph_loss(self):
+        """Confidence-weighted global SE(3) constraints on the body trajectory."""
+        zero = torch.zeros((), dtype=self.dtype, device=self.device)
+        if self.pose_graph_time_a.numel() == 0:
+            return {
+                "pose_graph_translation": zero,
+                "pose_graph_rotation": zero,
+                "pose_graph_translation_rmse": zero,
+                "pose_graph_rotation_rmse": zero,
+            }
+
+        body_rotation, body_center, _, _ = self.rig()
+        rotation_a = body_rotation[self.pose_graph_time_a]
+        rotation_b = body_rotation[self.pose_graph_time_b]
+        center_a = body_center[self.pose_graph_time_a]
+        center_b = body_center[self.pose_graph_time_b]
+        predicted_rotation = rotation_a.transpose(-1, -2) @ rotation_b
+        predicted_translation = torch.einsum(
+            "nij,nj->ni", rotation_a.transpose(-1, -2), center_b - center_a
+        )
+        rotation_residual = so3_log(
+            self.pose_graph_rotation.transpose(-1, -2) @ predicted_rotation
+        )
+        rotation_sq = torch.sum(rotation_residual ** 2, dim=-1)
+        translation_sq = torch.sum(
+            (predicted_translation - self.pose_graph_translation) ** 2, dim=-1
+        )
+        weight = self.pose_graph_weight / self.pose_graph_weight.mean().clamp_min(1e-12)
+        weight_sum = weight.sum().clamp_min(1e-12)
+        return {
+            "pose_graph_translation": self.robust_mean(
+                translation_sq, float(self.cfg["sigma_pose_graph_translation"]), weight
+            ),
+            "pose_graph_rotation": self.robust_mean(
+                rotation_sq, float(self.cfg["sigma_pose_graph_rotation"]), weight
+            ),
+            "pose_graph_translation_rmse": torch.sqrt(
+                (translation_sq * weight).sum() / weight_sum
+            ),
+            "pose_graph_rotation_rmse": torch.sqrt(
+                (rotation_sq * weight).sum() / weight_sum
+            ),
+        }
+
     def relative_pose_prior_loss(self):
         """Preserve local and long-range trajectory shape around initialization."""
         body_rotation, body_center, _, _ = self.rig()
@@ -510,6 +561,7 @@ class RigAwareJointModel(torch.nn.Module):
         losses.update(self.loop_loss())
         losses.update(self.trajectory_smoothness_loss())
         losses.update(self.scale_smoothness_loss())
+        losses.update(self.pose_graph_loss())
         losses.update(self.relative_pose_prior_loss())
         losses.update(self.prior_loss())
         total = (
@@ -529,6 +581,12 @@ class RigAwareJointModel(torch.nn.Module):
             + float(self.cfg["lambda_velocity"]) * losses["velocity"]
             + float(self.cfg["lambda_rotation_smoothness"]) * losses["rotation_smoothness"]
             + float(self.cfg["lambda_scale_smoothness"]) * losses["scale_smoothness"]
+            + float(
+                self.cfg.get("lambda_pose_graph_translation", self.cfg["lambda_pose_graph"])
+            ) * losses["pose_graph_translation"]
+            + float(
+                self.cfg.get("lambda_pose_graph_rotation", self.cfg["lambda_pose_graph"])
+            ) * losses["pose_graph_rotation"]
             + float(self.cfg["lambda_relative_pose_local"]) * (
                 losses["relative_pose_local_translation"]
                 + losses["relative_pose_local_rotation"]
@@ -543,6 +601,26 @@ class RigAwareJointModel(torch.nn.Module):
         )
         losses["total"] = total
         return losses
+
+    def rotation_objective(self, losses):
+        """Rotation-only objective for the RRE-first optimization phase."""
+        return (
+            float(self.cfg["lambda_rig_rotation"]) * losses["rig_rotation"]
+            + float(self.cfg["lambda_front_rotation"]) * losses["front_rotation"]
+            + float(self.cfg["lambda_relative_rotation"])
+            * losses["rig_relative_rotation"]
+            + float(self.cfg["lambda_loop"]) * losses["loop_rotation"]
+            + float(self.cfg["lambda_rotation_smoothness"])
+            * losses["rotation_smoothness"]
+            + float(
+                self.cfg.get("lambda_pose_graph_rotation", self.cfg["lambda_pose_graph"])
+            )
+            * losses["pose_graph_rotation"]
+            + float(self.cfg["lambda_relative_pose_local"])
+            * losses["relative_pose_local_rotation"]
+            + float(self.cfg["lambda_relative_pose_multiscale"])
+            * losses["relative_pose_multiscale_rotation"]
+        )
 
     @torch.no_grad()
     def export_numpy(self):

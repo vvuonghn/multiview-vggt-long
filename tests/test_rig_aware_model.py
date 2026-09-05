@@ -53,6 +53,11 @@ def _make_data(chunk_count=1, time_count=1):
         body_center_init=np.zeros((time_count, 3), dtype=np.float64),
         extrinsic_rotvec_init=np.zeros((2, 3), dtype=np.float64),
         extrinsic_translation_init=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        pose_graph_time_a=_empty(0, np.int64),
+        pose_graph_time_b=_empty(0, np.int64),
+        pose_graph_rotation=_empty((0, 3, 3)),
+        pose_graph_translation=_empty((0, 3)),
+        pose_graph_weight=_empty(0),
     )
 
 
@@ -169,6 +174,60 @@ class RigAwareModelTest(unittest.TestCase):
         self.assertGreater(perturbed["relative_pose_local_rotation"].item(), 0.0)
         self.assertGreater(perturbed["relative_pose_multiscale_translation"].item(), 0.0)
         self.assertGreater(perturbed["relative_pose_multiscale_rotation"].item(), 0.0)
+
+    def test_pose_graph_is_zero_for_matching_relative_se3(self):
+        data = _make_data(time_count=2)
+        data.body_center_init[1] = np.array([1.0, 0.0, 0.0])
+        data.body_rotvec_init[1, 2] = math.pi / 4.0
+        data.pose_graph_time_a = np.array([0], dtype=np.int64)
+        data.pose_graph_time_b = np.array([1], dtype=np.int64)
+        data.pose_graph_rotation = np.array(
+            [
+                [
+                    [math.sqrt(0.5), -math.sqrt(0.5), 0.0],
+                    [math.sqrt(0.5), math.sqrt(0.5), 0.0],
+                    [0.0, 0.0, 1.0],
+                ]
+            ],
+            dtype=np.float64,
+        )
+        data.pose_graph_translation = np.array([[1.0, 0.0, 0.0]])
+        data.pose_graph_weight = np.array([1.0])
+
+        graph = _make_model(data).pose_graph_loss()
+
+        self.assertLess(graph["pose_graph_translation_rmse"].item(), 1e-10)
+        self.assertLess(graph["pose_graph_rotation_rmse"].item(), 1e-8)
+
+    def test_pose_graph_penalizes_trajectory_drift(self):
+        data = _make_data(time_count=2)
+        data.pose_graph_time_a = np.array([0], dtype=np.int64)
+        data.pose_graph_time_b = np.array([1], dtype=np.int64)
+        data.pose_graph_rotation = np.eye(3, dtype=np.float64)[None]
+        data.pose_graph_translation = np.array([[1.0, 0.0, 0.0]])
+        data.pose_graph_weight = np.array([1.0])
+        model = _make_model(data)
+        with torch.no_grad():
+            model.body_center[1] = torch.tensor([1.0, 0.4, 0.0], dtype=torch.float64)
+
+        graph = model.pose_graph_loss()
+
+        self.assertGreater(graph["pose_graph_translation"].item(), 0.0)
+
+    def test_rotation_objective_ignores_translation_only_error(self):
+        data = _make_data(time_count=2)
+        data.pose_graph_time_a = np.array([0], dtype=np.int64)
+        data.pose_graph_time_b = np.array([1], dtype=np.int64)
+        data.pose_graph_rotation = np.eye(3, dtype=np.float64)[None]
+        data.pose_graph_translation = np.array([[1.0, 0.0, 0.0]])
+        data.pose_graph_weight = np.array([1.0])
+        model = _make_model(data)
+        model.cfg["lambda_pose_graph_translation"] = 1.0
+        model.cfg["lambda_pose_graph_rotation"] = 1.0
+        losses = model()
+
+        self.assertGreater(losses["total"].item(), 0.0)
+        self.assertLess(model.rotation_objective(losses).item(), 1e-10)
 
 
 if __name__ == "__main__":
