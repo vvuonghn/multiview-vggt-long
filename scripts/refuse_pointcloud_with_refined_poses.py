@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Re-fuse raw VGGT point maps using refined per-frame camera poses."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from loop_utils.sim3utils import merge_ply_files, save_confident_pointcloud_batch
+
+
+def load_config(path: Path) -> dict:
+    with path.open() as handle:
+        config = yaml.safe_load(handle) or {}
+    inherited = config.get("inherit_from")
+    if inherited:
+        inherited_path = Path(inherited)
+        if not inherited_path.is_absolute():
+            inherited_path = Path(__file__).resolve().parents[1] / inherited_path
+        base = load_config(inherited_path)
+        update_recursive(base, config)
+        return base
+    return config
+
+
+def update_recursive(base: dict, update: dict) -> None:
+    for key, value in update.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            update_recursive(base[key], value)
+        else:
+            base[key] = value
+
+
+def load_poses(path: Path) -> np.ndarray:
+    values = np.loadtxt(path, dtype=np.float64)
+    if values.ndim == 1:
+        values = values[None]
+    return values.reshape(-1, 4, 4)
+
+
+def load_chunk_times(manifest: Path) -> dict[int, list[int]]:
+    output: dict[int, list[int]] = {}
+    with manifest.open(newline="") as handle:
+        for row in csv.DictReader(handle):
+            chunk = int(row["chunk_idx"])
+            time = int(row["time_idx"])
+            if time not in output.setdefault(chunk, []):
+                output[chunk].append(time)
+    return output
+
+
+def transform_frame_points(points: np.ndarray, old_pose: np.ndarray, new_pose: np.ndarray) -> np.ndarray:
+    correction = new_pose @ np.linalg.inv(old_pose)
+    return np.einsum("ij,hwj->hwi", correction[:3, :3], points) + correction[:3, 3]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--source", required=True, type=Path, help="original reconstruction directory")
+    parser.add_argument("--refined", required=True, type=Path, help="directory containing refined all-view poses")
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--camera-order", required=True)
+    args = parser.parse_args()
+
+    cameras = [value.strip() for value in args.camera_order.split(",") if value.strip()]
+    refined_poses = load_poses(args.refined / "camera_poses_all_views.txt")
+    chunk_times = load_chunk_times(args.source / "multiview_frame_manifest.csv")
+    config = load_config(args.config)
+    point_cfg = config["Model"]["Pointcloud_Save"]
+    use_filter = point_cfg.get("use_conf_filter", point_cfg.get("use_confidence_filtering", True))
+    sample_ratio = float(point_cfg["sample_ratio"])
+
+    pcd_dir = args.output / "pcd"
+    pcd_dir.mkdir(parents=True, exist_ok=True)
+    diagnostics = {"chunks": [], "camera_order": cameras, "sample_ratio": sample_ratio}
+
+    for chunk, times in sorted(chunk_times.items()):
+        raw_path = args.source / "_tmp_results_unaligned" / f"chunk_{chunk}.npy"
+        if not raw_path.exists():
+            raise FileNotFoundError(
+                f"missing {raw_path}; rerun reconstruction with Model.delete_temp_files=false"
+            )
+        data = np.load(raw_path, allow_pickle=True).item()
+        points = np.asarray(data["world_points"]).copy()
+        old_poses = np.asarray(data["extrinsic"])
+        expected = len(times) * len(cameras)
+        if len(points) != expected or len(old_poses) != expected:
+            raise ValueError(
+                f"chunk {chunk}: expected {expected} frames from manifest, "
+                f"got points={len(points)}, poses={len(old_poses)}"
+            )
+
+        for local_time, global_time in enumerate(times):
+            for camera in range(len(cameras)):
+                local = local_time * len(cameras) + camera
+                global_index = global_time * len(cameras) + camera
+                points[local] = transform_frame_points(
+                    points[local], old_poses[local], refined_poses[global_index]
+                )
+
+        conf = np.asarray(data["world_points_conf"])
+        valid_conf = conf[np.isfinite(conf) & (conf > 0)]
+        if use_filter and valid_conf.size:
+            percentile = float(point_cfg["conf_threshold_coef"])
+            if percentile <= 1.0:
+                percentile *= 100.0
+            threshold = float(np.percentile(valid_conf, percentile))
+        else:
+            threshold = -1.0
+        images = np.asarray(data["images"])
+        colors = (images.transpose(0, 2, 3, 1) * 255).astype(np.uint8)
+        np.random.seed(42 + chunk)
+        save_confident_pointcloud_batch(
+            points, colors, conf, str(pcd_dir / f"{chunk}_pcd.ply"),
+            threshold, sample_ratio=sample_ratio,
+        )
+        diagnostics["chunks"].append(
+            {"chunk": chunk, "frames": len(points), "confidence_threshold": threshold}
+        )
+
+    merge_ply_files(str(pcd_dir), str(pcd_dir / "combined_pcd.ply"))
+    with (args.output / "refusion.json").open("w") as handle:
+        json.dump(diagnostics, handle, indent=2)
+
+
+if __name__ == "__main__":
+    main()

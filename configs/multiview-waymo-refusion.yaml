@@ -1,0 +1,7 @@
+inherit_from: "configs/multiview-waymo.yaml"
+
+Model:
+  # Per-frame point maps are required to re-fuse geometry after camera-pose
+  # refinement. Use this only for refusion experiments because it consumes
+  # substantially more disk space than the default runner.
+  delete_temp_files: False

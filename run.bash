@@ -8,7 +8,11 @@ data_root="data/${dataset}"
 output_root="exps/waymo-multiview"
 run_time="$(date '+%Y-%m-%d-%H-%M-%S')"
 run_root="${output_root}/${run_time}"
-config_path="configs/multiview-waymo.yaml"
+# Re-fusion needs the raw per-frame point maps after reconstruction.
+config_path="configs/multiview-waymo-refusion.yaml"
+camera_order="FRONT,FRONT_LEFT,FRONT_RIGHT,SIDE_LEFT,SIDE_RIGHT"
+traj_camera="FRONT"
+rotation_refinement_name="visual-consensus-0.50"
 
 scene_ls=(
     183829460855609442
@@ -76,6 +80,57 @@ for scene in "${scene_ls[@]}"; do
                 --eval_pcd \
                 --eval_traj
 
+            # Step 3: refine frame-to-frame rotations using independent visual
+            # measurements from all synchronized cameras. This is the selected
+            # RRE winner; it does not read GT poses or lidar during refinement.
+            refinement_dir="${scene_run_dir}/${rotation_refinement_name}"
+            python scripts/refine_multicam_rotation.py \
+                --source "${scene_run_dir}" \
+                --output "${refinement_dir}" \
+                --mode visual \
+                --image-root "${image_dir}" \
+                --intrinsic-root "${data_folder}/intrinsic" \
+                --camera-order "${camera_order}" \
+                --consensus-strength 0.50
+
+            python eval/eval_waymo.py \
+                --GT "${data_folder}" \
+                --pred "${refinement_dir}" \
+                --report_dir "${refinement_dir}" \
+                --config "${config_path}" \
+                --camera_order "${camera_order}" \
+                --traj_camera "${traj_camera}" \
+                --eval_pcd \
+                --eval_traj
+
+            # Step 3b: make geometry consistent with the refined rotations by
+            # transforming each raw per-frame point map with its camera-pose
+            # correction, then filtering and merging the point maps again.
+            refusion_dir="${scene_run_dir}/${rotation_refinement_name}-refused"
+            python scripts/refuse_pointcloud_with_refined_poses.py \
+                --source "${scene_run_dir}" \
+                --refined "${refinement_dir}" \
+                --output "${refusion_dir}" \
+                --config "${config_path}" \
+                --camera-order "${camera_order}"
+
+            cp \
+                "${refinement_dir}/camera_poses.txt" \
+                "${refinement_dir}/camera_poses_all_views.txt" \
+                "${refinement_dir}/intrinsic.txt" \
+                "${refinement_dir}/intrinsic_all_views.txt" \
+                "${refusion_dir}/"
+
+            python eval/eval_waymo.py \
+                --GT "${data_folder}" \
+                --pred "${refusion_dir}" \
+                --report_dir "${refusion_dir}" \
+                --config "${config_path}" \
+                --camera_order "${camera_order}" \
+                --traj_camera "${traj_camera}" \
+                --eval_pcd \
+                --eval_traj
+
             #DO NOT REMOVE THE FOLLOWING COMMENTED OUT BLOCKS. They are useful for cross-checking and visualization.
 
             # Optional cross-check: export to TALO format, then run the TALO-style eval.
@@ -98,7 +153,7 @@ for scene in "${scene_ls[@]}"; do
             # Keep --cameras in sync with Model.camera_order in "${config_path}".
             python vis/vis_waymo.py \
                 --gt "${data_folder}" \
-                --pred "${scene_run_dir}" \
+                --pred "${refusion_dir}" \
                 --cameras "FRONT,FRONT_LEFT,FRONT_RIGHT,SIDE_LEFT,SIDE_RIGHT" \
                 --pov-camera "FRONT" \
                 --pointcloud pred \

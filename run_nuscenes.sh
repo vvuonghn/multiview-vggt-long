@@ -12,6 +12,7 @@ python_bin="${PYTHON_BIN:-python}"
 
 camera_order="CAM_FRONT,CAM_FRONT_LEFT,CAM_BACK_LEFT,CAM_BACK,CAM_BACK_RIGHT,CAM_FRONT_RIGHT"
 traj_camera="CAM_FRONT"
+rotation_refinement_name="visual-consensus-0.50"
 run_time="$(date '+%Y-%m-%d-%H-%M-%S')"
 run_root="${output_root}/${run_time}"
 
@@ -106,10 +107,33 @@ for scene in "${scene_ls[@]}"; do
         --eval_pcd \
         --eval_traj
 
+    # Step 2c: apply the Waymo-selected visual rotation consensus without
+    # retuning its strength on NuScenes.
+    refinement_dir="${scene_run_dir}/${rotation_refinement_name}"
+    "${python_bin}" scripts/refine_multicam_rotation.py \
+        --source "${scene_run_dir}" \
+        --output "${refinement_dir}" \
+        --mode visual \
+        --image-root "${image_dir}" \
+        --intrinsic-root "${data_folder}/intrinsic" \
+        --camera-order "${camera_order}" \
+        --consensus-strength 0.50
+
+    "${python_bin}" eval/eval_waymo.py \
+        --GT "${data_folder}" \
+        --pred "${refinement_dir}" \
+        --report_dir "${refinement_dir}" \
+        --config "${config_path}" \
+        --camera_order "${camera_order}" \
+        --traj_camera "${traj_camera}" \
+        --gt_cameras "${camera_order}" \
+        --eval_pcd \
+        --eval_traj
+
     # Step 3: render a reconstruction/trajectory comparison video.
     "${python_bin}" vis/vis_waymo.py \
         --gt "${data_folder}" \
-        --pred "${scene_run_dir}" \
+        --pred "${refinement_dir}" \
         --cameras "${camera_order}" \
         --pov-camera "${traj_camera}" \
         --pointcloud pred \
