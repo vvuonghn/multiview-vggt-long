@@ -112,3 +112,37 @@ accuracy error by `16.63%`, completeness error by `13.03%`, and Chamfer by
 `14.55%`; RTE increases by `2.33%` and ATE is unchanged. Relative to pose-only,
 re-fusion reduces Chamfer by a further `10.50%`. This is now the preferred
 Waymo output when raw point maps are available.
+
+### Integrated visual-factor follow-up (2026-09-06)
+
+The frame-to-frame visual refinement was integrated into the rig-aware joint
+optimizer as robust body-frame SO(3) factors. SIFT/MAGSAC measurements are
+formed independently for every camera, fused with inlier-weighted robust SO(3)
+averaging, and added at temporal offsets 1, 2, 4, and 8. The optimizer first
+updates body rotations, then translations, then performs a constrained joint
+stage. Camera extrinsics remain frozen. No evaluation pose or lidar is read by
+the estimator.
+
+Waymo development ablation:
+
+| Method | ATE | RTE | RRE | Acc | Comp | Chamfer |
+|---|---:|---:|---:|---:|---:|---:|
+| baseline | 1.82149 | 0.79154 | 0.24163 | 0.86662 | 1.19155 | 1.02909 |
+| joint visual, rotation only | 1.82149 | 0.79451 | 0.14278 | 0.89045 | 1.23137 | 1.06091 |
+| joint visual, fixed rotation | 1.72520 | 0.69354 | 0.14275 | 0.88891 | 1.24067 | 1.06479 |
+| joint visual, constrained | 1.60850 | 0.68721 | 0.09803 | 0.84516 | 1.19117 | 1.01817 |
+| joint visual, multiscale | 1.56980 | 0.68707 | 0.08103 | 0.84558 | 1.18846 | 1.01702 |
+
+`joint-visual-multiscale` is the new winner. Across all seven Waymo sequences,
+mean ATE changed from `0.62267` to `0.56965` (`-8.52%`), RTE from `0.27390`
+to `0.25649` (`-6.36%`), RRE from `0.15099` to `0.08549` (`-43.38%`), and
+Chamfer from `0.54820` to `0.54624` (`-0.36%`). RRE improved on 7/7 sequences
+and every sequence passed the 10% regression rule. Outputs are in
+`exps/waymo-multiview/improve-rre/joint-visual-multiscale/`.
+
+The unchanged winner configuration passed the NuScenes gate. Across seven
+scenes, mean ATE changed from `0.85568` to `0.83412` (`-2.52%`), RTE from
+`0.32422` to `0.31364` (`-3.26%`), RRE from `0.20948` to `0.14736`
+(`-29.66%`), and Chamfer from `0.89665` to `0.87872` (`-2.00%`). RRE improved
+on 7/7 scenes, so this method is eligible to be the shared default. Outputs are
+in `exps/nuscenes-multiview/improve-rre/joint-visual-multiscale/`.

@@ -1,0 +1,17 @@
+inherit_from: "configs/multiview-waymo.yaml"
+
+Model:
+  rig_aware:
+    max_iterations: 360
+    learning_rate: 0.01
+    rotation_iteration_ratio: 0.40
+    optimization_policy: visual_fixed_translation
+    restore_phase_best: true
+    freeze_extrinsics_in_joint: true
+    lambda_visual_rotation: 3.0
+    sigma_visual_rotation: 0.02
+    visual_rotation:
+      enable: true
+      deltas: [1]
+      min_inliers: 10
+

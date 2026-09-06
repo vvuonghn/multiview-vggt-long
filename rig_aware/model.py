@@ -89,6 +89,8 @@ class RigAwareJointModel(torch.nn.Module):
             "loop_chunk_b",
             "pose_graph_time_a",
             "pose_graph_time_b",
+            "visual_rotation_time_a",
+            "visual_rotation_time_b",
         ):
             value = getattr(data, name, [])
             self.register_buffer(name, torch.as_tensor(value, dtype=torch.long, device=device))
@@ -110,6 +112,8 @@ class RigAwareJointModel(torch.nn.Module):
             "pose_graph_rotation",
             "pose_graph_translation",
             "pose_graph_weight",
+            "visual_rotation",
+            "visual_rotation_weight",
         ):
             value = getattr(data, name, [])
             self.register_buffer(name, torch.as_tensor(value, dtype=dtype, device=device))
@@ -515,6 +519,27 @@ class RigAwareJointModel(torch.nn.Module):
             "relative_pose_multiscale_rotation_rmse": rmse_or_zero(multiscale_rotation_sq),
         }
 
+    def visual_rotation_loss(self):
+        """Robust image-derived SO(3) constraints on body-pose increments."""
+        zero = torch.zeros((), dtype=self.dtype, device=self.device)
+        if self.visual_rotation_time_a.numel() == 0:
+            return {"visual_rotation": zero, "visual_rotation_rmse": zero}
+        body_rotation, _, _, _ = self.rig()
+        rotation_a = body_rotation[self.visual_rotation_time_a]
+        rotation_b = body_rotation[self.visual_rotation_time_b]
+        predicted = rotation_a.transpose(-1, -2) @ rotation_b
+        residual = so3_log(self.visual_rotation.transpose(-1, -2) @ predicted)
+        squared = torch.sum(residual ** 2, dim=-1)
+        weight = self.visual_rotation_weight / self.visual_rotation_weight.mean().clamp_min(1e-12)
+        return {
+            "visual_rotation": self.robust_mean(
+                squared, float(self.cfg["sigma_visual_rotation"]), weight
+            ),
+            "visual_rotation_rmse": torch.sqrt(
+                (squared * weight).sum() / weight.sum().clamp_min(1e-12)
+            ),
+        }
+
     def prior_loss(self):
         kappa = self.intrinsics()
         k_prior_sq = torch.sum((kappa - self.intrinsic_prior) ** 2, dim=-1)
@@ -563,6 +588,7 @@ class RigAwareJointModel(torch.nn.Module):
         losses.update(self.scale_smoothness_loss())
         losses.update(self.pose_graph_loss())
         losses.update(self.relative_pose_prior_loss())
+        losses.update(self.visual_rotation_loss())
         losses.update(self.prior_loss())
         total = (
             float(self.cfg["lambda_rig_position"]) * losses["rig_position"]
@@ -598,6 +624,7 @@ class RigAwareJointModel(torch.nn.Module):
             + float(self.cfg["lambda_extrinsic_rotation_prior"]) * losses["extrinsic_rotation_prior"]
             + float(self.cfg["lambda_intrinsic_prior"]) * losses["intrinsic_prior"]
             + float(self.cfg["lambda_extrinsic_prior"]) * losses["extrinsic_prior"]
+            + float(self.cfg["lambda_visual_rotation"]) * losses["visual_rotation"]
         )
         losses["total"] = total
         return losses
@@ -620,6 +647,7 @@ class RigAwareJointModel(torch.nn.Module):
             * losses["relative_pose_local_rotation"]
             + float(self.cfg["lambda_relative_pose_multiscale"])
             * losses["relative_pose_multiscale_rotation"]
+            + float(self.cfg["lambda_visual_rotation"]) * losses["visual_rotation"]
         )
 
     @torch.no_grad()

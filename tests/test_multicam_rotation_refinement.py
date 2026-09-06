@@ -8,6 +8,7 @@ from scripts.refine_multicam_rotation import (
     infer_rig_rotations,
     integrate,
 )
+from rig_aware.visual_rotation import robust_rotation_mean
 
 
 class MultiCameraRotationRefinementTest(unittest.TestCase):
@@ -32,6 +33,14 @@ class MultiCameraRotationRefinementTest(unittest.TestCase):
             np.transpose(deltas, (0, 2, 1)) @ body_delta
         ).magnitude()
         self.assertLess(np.degrees(np.median(errors)), 0.1)
+
+    def test_inlier_weighted_rotation_mean_prefers_supported_measurement(self):
+        rotations = Rotation.from_euler("z", [1.0, 8.0], degrees=True).as_matrix()
+        mean, _, _ = robust_rotation_mean(
+            rotations, base_weights=np.array([100.0, 10.0]), sigma=0.2
+        )
+        angle = Rotation.from_matrix(mean).as_euler("xyz", degrees=True)[2]
+        self.assertLess(abs(angle - 1.0), 0.5)
 
 
 if __name__ == "__main__":

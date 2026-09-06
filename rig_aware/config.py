@@ -78,6 +78,12 @@ DEFAULT_RIG_AWARE_CONFIG = {
     "robust_init_rotation_sigma": 0.10,
     "sigma_extrinsic_translation": 0.25,
     "sigma_extrinsic_rotation": 0.035,
+    "lambda_visual_rotation": 0.0,
+    "sigma_visual_rotation": 0.02,
+    "visual_rotation": {"enable": False, "deltas": [1], "min_inliers": 10},
+    "optimization_policy": "default",
+    "restore_phase_best": False,
+    "freeze_extrinsics_in_joint": False,
     "min_depth": 1e-6,
 }
 

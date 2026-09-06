@@ -1,0 +1,14 @@
+inherit_from: "configs/joint-visual-multiscale.yaml"
+
+Model:
+  n_camera: 6
+  camera_order: "CAM_FRONT,CAM_FRONT_LEFT,CAM_BACK_LEFT,CAM_BACK,CAM_BACK_RIGHT,CAM_FRONT_RIGHT"
+  loop_camera: "CAM_FRONT"
+  traj_camera: "CAM_FRONT"
+  image_resolution: [1600,900]
+  sim3_constraint:
+    camera_pose:
+      cameras: "CAM_FRONT"
+  rig_aware:
+    reference_camera: "CAM_FRONT"
+

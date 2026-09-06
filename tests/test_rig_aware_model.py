@@ -229,6 +229,32 @@ class RigAwareModelTest(unittest.TestCase):
         self.assertGreater(losses["total"].item(), 0.0)
         self.assertLess(model.rotation_objective(losses).item(), 1e-10)
 
+    def test_visual_rotation_factor_matches_body_increment(self):
+        data = _make_data(time_count=2)
+        angle = math.pi / 12.0
+        data.body_rotvec_init[1, 2] = angle
+        data.visual_rotation_time_a = np.array([0], dtype=np.int64)
+        data.visual_rotation_time_b = np.array([1], dtype=np.int64)
+        data.visual_rotation = np.array(
+            [
+                [
+                    [math.cos(angle), -math.sin(angle), 0.0],
+                    [math.sin(angle), math.cos(angle), 0.0],
+                    [0.0, 0.0, 1.0],
+                ]
+            ],
+            dtype=np.float64,
+        )
+        data.visual_rotation_weight = np.array([1.0], dtype=np.float64)
+        model = _make_model(data)
+        visual = model.visual_rotation_loss()
+        self.assertLess(visual["visual_rotation_rmse"].item(), 1e-8)
+
+        with torch.no_grad():
+            model.body_rotvec[1, 2] += 0.1
+        visual = model.visual_rotation_loss()
+        self.assertGreater(visual["visual_rotation"].item(), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

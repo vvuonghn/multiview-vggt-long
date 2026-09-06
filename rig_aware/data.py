@@ -52,6 +52,11 @@ class RigAwareData:
     pose_graph_rotation: np.ndarray
     pose_graph_translation: np.ndarray
     pose_graph_weight: np.ndarray
+    visual_rotation_time_a: np.ndarray
+    visual_rotation_time_b: np.ndarray
+    visual_rotation: np.ndarray
+    visual_rotation_weight: np.ndarray
+    visual_rotation_diagnostics: dict
 
 
 def _rotation_average(rotations):
@@ -461,6 +466,33 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
 
     pose_graph = _build_pose_graph_edges(observations, extr_r, extr_t, cfg)
 
+    visual_cfg = cfg.get("visual_rotation", {})
+    if visual_cfg.get("enable", False):
+        from pathlib import Path
+
+        from rig_aware.visual_rotation import extract_visual_rotation_edges
+
+        image_root = Path(visual_cfg.get("image_root") or runner.img_dir)
+        intrinsic_root = Path(
+            visual_cfg.get("intrinsic_root") or image_root.parent / "intrinsic"
+        )
+        visual_rotation = extract_visual_rotation_edges(
+            image_root=image_root,
+            intrinsic_root=intrinsic_root,
+            camera_order=camera_order,
+            rig=np.stack(extr_r),
+            deltas=visual_cfg.get("deltas", [1]),
+            min_inliers=int(visual_cfg.get("min_inliers", 10)),
+        )
+    else:
+        visual_rotation = (
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            np.empty((0, 3, 3), dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+            {},
+        )
+
     relative_rig = _build_relative_rig_edges(observations, ref_idx)
 
     edge_parts = []
@@ -572,4 +604,9 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
         pose_graph_rotation=pose_graph[2],
         pose_graph_translation=pose_graph[3],
         pose_graph_weight=pose_graph[4],
+        visual_rotation_time_a=visual_rotation[0],
+        visual_rotation_time_b=visual_rotation[1],
+        visual_rotation=visual_rotation[2],
+        visual_rotation_weight=visual_rotation[3],
+        visual_rotation_diagnostics=visual_rotation[4],
     )

@@ -30,11 +30,16 @@ def _phase_parameter_groups(model, cfg):
     joint = list(rotation) + list(translation)
     if cfg.get("optimize_chunk_scale", True):
         joint.append(model.chunk_log_scale)
-    if cfg.get("optimize_extrinsic", True):
+    if cfg.get("optimize_extrinsic", True) and not cfg.get("freeze_extrinsics_in_joint", False):
         joint.extend([model.extrinsic_rotvec, model.extrinsic_translation])
     if cfg.get("optimize_intrinsic", False):
         joint.extend([model.log_fx, model.log_fy, model.cx, model.cy])
-    return {"rotation": rotation, "translation": translation, "joint": joint}
+    return {
+        "rotation": rotation,
+        "visual_rotation": [model.body_rotvec],
+        "translation": translation,
+        "joint": joint,
+    }
 
 
 def _set_trainable_parameters(model, trainable_params):
@@ -151,8 +156,19 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
         f"loop_rot_rmse={init_metrics.get('loop_rotation_rmse', 0.0):.6g} "
         f"loop_scale_rmse={init_metrics.get('loop_scale_rmse', 0.0):.6g}"
     )
+    rotation_phase = (
+        "visual_rotation"
+        if cfg.get("visual_rotation", {}).get("enable", False)
+        else "rotation"
+    )
+    policy = cfg.get("optimization_policy", "default")
+    if policy == "visual_rotation_only":
+        rotation_iterations, translation_iterations, joint_iterations = max_iterations, 0, 0
+    elif policy == "visual_fixed_translation":
+        joint_iterations = 0
+        translation_iterations = max_iterations - rotation_iterations
     phase_specs = [
-        ("rotation", rotation_iterations, float(cfg["learning_rate"])),
+        (rotation_phase, rotation_iterations, float(cfg["learning_rate"])),
         (
             "translation",
             translation_iterations,
@@ -184,13 +200,16 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
             f"[RigAware] phase={phase_name} iterations={phase_iterations} "
             f"lr={phase_lr:.4g} trainable={len(trainable_params)}"
         )
+        phase_best_score = float("inf")
+        phase_best_state = deepcopy(model.state_dict())
+        phase_best_metrics = _evaluate_metrics(model)
 
         for phase_itr in range(phase_iterations):
             optimizer.zero_grad(set_to_none=True)
             losses = model()
             objective = (
                 model.rotation_objective(losses)
-                if phase_name == "rotation"
+                if phase_name in ("rotation", "visual_rotation")
                 else losses["total"]
             )
             objective.backward()
@@ -203,9 +222,22 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
             history.append(row)
             scheduler.step(
                 float(objective.detach().cpu())
-                if phase_name == "rotation"
+                if phase_name in ("rotation", "visual_rotation")
                 else row["total"]
             )
+            with torch.no_grad():
+                evaluated = model()
+                phase_score = float(
+                    (
+                        model.rotation_objective(evaluated)
+                        if phase_name in ("rotation", "visual_rotation")
+                        else evaluated["total"]
+                    ).detach().cpu()
+                )
+            if phase_score < phase_best_score:
+                phase_best_score = phase_score
+                phase_best_state = deepcopy(model.state_dict())
+                phase_best_metrics = deepcopy(row)
             if row["total"] < best_total:
                 best_total = row["total"]
                 best_metrics = deepcopy(row)
@@ -242,6 +274,7 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
                     f"rel_multi_r={row.get('relative_pose_multiscale_rotation_rmse', 0.0):.6g} "
                     f"graph_t={row.get('pose_graph_translation_rmse', 0.0):.6g} "
                     f"graph_r={row.get('pose_graph_rotation_rmse', 0.0):.6g} "
+                    f"visual_r={row.get('visual_rotation_rmse', 0.0):.6g} "
                     f"reproj_rmse={row['reprojection_rmse']:.6g}"
                 )
 
@@ -258,6 +291,16 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
                 phase_iterations = phase_itr + 1
                 break
 
+        if cfg.get("restore_phase_best", False):
+            # Phase-local selection is essential when a later translation phase
+            # must preserve the visual rotation optimum from the previous phase.
+            if phase_best_score < float("inf"):
+                model.load_state_dict(phase_best_state)
+                best_state = deepcopy(phase_best_state)
+                best_metrics = deepcopy(phase_best_metrics)
+                best_total = best_metrics["total"]
+                best_iteration = int(best_metrics["iteration"])
+
     model.load_state_dict(best_state)
     export = model.export_numpy()
     final_metrics = _evaluate_metrics(model)
@@ -273,6 +316,8 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
         "num_reprojection_observations": int(len(data.reproj_chunk)),
         "num_loop_constraints": int(len(data.loop_chunk_a)),
         "num_pose_graph_constraints": int(len(data.pose_graph_time_a)),
+        "num_visual_rotation_constraints": int(len(data.visual_rotation_time_a)),
+        "visual_rotation": data.visual_rotation_diagnostics,
         "camera_order": data.camera_order,
         "reference_camera": data.reference_camera,
         "body_initialization": {

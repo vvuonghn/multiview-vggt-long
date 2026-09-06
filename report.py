@@ -22,8 +22,10 @@ RECON_METRICS = ["Acc.", "Com.", "Cha."]
 POSE_METRIC_KEYS = ["ATE_RMSE", "RTE_RMSE", "RRE_RMSE"]
 RECON_METRIC_KEYS = ["acc", "comp", "chamfer"]
 EXP_BASE_ROOT = Path(__file__).resolve().parent / "exps/waymo-multiview"
-DEFAULT_EXP_NAME = "2026-07-22-21-39-05"
-METHOD_DIRS = ("sim3", "sim3+rig_aware")
+DEFAULT_EXP_NAME = "improve-rre/joint-visual-multiscale"
+LEGACY_METHOD_DIRS = ("sim3", "sim3+rig_aware")
+# Kept as an alias for callers that import the original public constant.
+METHOD_DIRS = LEGACY_METHOD_DIRS
 PLOT_FILENAME = "trajectory_vs_pcd_after_icp.png"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -44,7 +46,38 @@ def find_sequence_dir(exp_root, sequence):
     )
 
 
-def load_method_scores(exp_root, method_dir, metric_group, metric_keys):
+def discover_method_paths(exp_root):
+    """Map report labels to metric directories for old and new output layouts."""
+    sequence_dirs = [
+        child
+        for child in sorted(exp_root.iterdir())
+        if child.is_dir()
+    ]
+    method_paths = OrderedDict()
+
+    # New benchmark layout: <exp>/<sequence>/eval_metrics.json.
+    if any((sequence_dir / "eval_metrics.json").is_file() for sequence_dir in sequence_dirs):
+        method_paths[exp_root.name] = Path(".")
+
+    # Original layout: <exp>/<sequence>/<method>/eval_metrics.json. Discover
+    # additional evaluated methods as well as the two historical defaults.
+    nested_methods = {
+        method_dir.name
+        for sequence_dir in sequence_dirs
+        for method_dir in sequence_dir.iterdir()
+        if method_dir.is_dir() and (method_dir / "eval_metrics.json").is_file()
+    }
+    ordered_nested_methods = [
+        *[name for name in LEGACY_METHOD_DIRS if name in nested_methods],
+        *sorted(nested_methods.difference(LEGACY_METHOD_DIRS)),
+    ]
+    for method_name in ordered_nested_methods:
+        method_paths[method_name] = Path(method_name)
+
+    return method_paths
+
+
+def load_method_scores(exp_root, method_path, metric_group, metric_keys):
     scores = {}
 
     if not exp_root.is_dir():
@@ -57,7 +90,7 @@ def load_method_scores(exp_root, method_dir, metric_group, metric_keys):
             scores[seq] = None
             continue
 
-        metrics_path = seq_dir / method_dir / "eval_metrics.json"
+        metrics_path = seq_dir / method_path / "eval_metrics.json"
         if not metrics_path.is_file():
             scores[seq] = None
             continue
@@ -75,16 +108,19 @@ def load_method_scores(exp_root, method_dir, metric_group, metric_keys):
     return scores
 
 
-def build_method_reports(exp_root):
+def build_method_reports(exp_root, method_paths=None):
+    if method_paths is None:
+        method_paths = discover_method_paths(exp_root)
+
     pose_reports = OrderedDict()
     recon_reports = OrderedDict()
 
-    for method_dir in METHOD_DIRS:
-        pose_reports[method_dir] = load_method_scores(
-            exp_root, method_dir, "trajectory", POSE_METRIC_KEYS
+    for method_name, method_path in method_paths.items():
+        pose_reports[method_name] = load_method_scores(
+            exp_root, method_path, "trajectory", POSE_METRIC_KEYS
         )
-        recon_reports[method_dir] = load_method_scores(
-            exp_root, method_dir, "pcd_after_icp", RECON_METRIC_KEYS
+        recon_reports[method_name] = load_method_scores(
+            exp_root, method_path, "pcd_after_icp", RECON_METRIC_KEYS
         )
 
     return pose_reports, recon_reports
@@ -410,8 +446,9 @@ def plot_comparison_values(method_values, title, output_path):
     import matplotlib.pyplot as plt
     import numpy as np
 
-    colors = ("#4C78A8", "#F58518")
-    width = 0.36
+    method_names = list(method_values)
+    colors = plt.get_cmap("tab10").colors
+    width = 0.8 / len(method_names)
     x = np.arange(3)
     fig, axes = plt.subplots(1, 2, figsize=(13, 5.4), constrained_layout=True)
 
@@ -421,16 +458,16 @@ def plot_comparison_values(method_values, title, output_path):
     )
     for axis, (panel_title, metric_names, value_index) in zip(axes, panels):
         all_panel_values = []
-        for method_index, method in enumerate(METHOD_DIRS):
+        for method_index, method in enumerate(method_names):
             values = method_values[method][value_index]
             all_panel_values.extend(values)
-            offset = (method_index - 0.5) * width
+            offset = (method_index - (len(method_names) - 1) / 2) * width
             bars = axis.bar(
                 x + offset,
                 values,
                 width,
                 label=method,
-                color=colors[method_index],
+                color=colors[method_index % len(colors)],
             )
             for bar, value in zip(bars, values):
                 axis.annotate(
@@ -458,10 +495,18 @@ def plot_comparison_values(method_values, title, output_path):
     plt.close(fig)
 
 
-def plot_sample_comparison(sample_dir, output_name=PLOT_FILENAME):
+def plot_sample_comparison(
+    sample_dir, output_name=PLOT_FILENAME, method_paths=None
+):
     """Create one PNG containing trajectory and reconstruction bar charts."""
+    if method_paths is None:
+        method_paths = OrderedDict(
+            (method, Path(method)) for method in LEGACY_METHOD_DIRS
+        )
+
     metrics_paths = {
-        method: sample_dir / method / "eval_metrics.json" for method in METHOD_DIRS
+        method: sample_dir / method_path / "eval_metrics.json"
+        for method, method_path in method_paths.items()
     }
     missing = [method for method, path in metrics_paths.items() if not path.is_file()]
     if missing:
@@ -473,28 +518,49 @@ def plot_sample_comparison(sample_dir, output_name=PLOT_FILENAME):
     output_path = sample_dir / "compare" / output_name
     plot_comparison_values(
         method_values,
-        f"sim3 vs sim3+rig_aware — {sample_dir.name}",
+        f"Method results — {sample_dir.name}",
         output_path,
     )
     return output_path, None
 
 
-def generate_comparison_plots(exp_root, output_name=PLOT_FILENAME):
+def generate_comparison_plots(
+    exp_root, output_name=PLOT_FILENAME, method_paths=None
+):
+    if method_paths is None:
+        method_paths = discover_method_paths(exp_root)
+
     results = []
     for sample_dir in sorted(child for child in exp_root.iterdir() if child.is_dir()):
         # Ignore unrelated directories while still reporting partially evaluated samples.
-        if not any((sample_dir / method).is_dir() for method in METHOD_DIRS):
+        if not any(
+            (sample_dir / method_path / "eval_metrics.json").is_file()
+            for method_path in method_paths.values()
+        ):
             continue
-        results.append((sample_dir, *plot_sample_comparison(sample_dir, output_name)))
+        results.append(
+            (
+                sample_dir,
+                *plot_sample_comparison(
+                    sample_dir, output_name=output_name, method_paths=method_paths
+                ),
+            )
+        )
     return results
 
 
-def plot_average_comparison(exp_root, output_name=PLOT_FILENAME):
+def plot_average_comparison(
+    exp_root, output_name=PLOT_FILENAME, method_paths=None
+):
     """Average every metric over samples that contain results for both methods."""
+    if method_paths is None:
+        method_paths = discover_method_paths(exp_root)
+
     sample_values = []
     for sample_dir in sorted(child for child in exp_root.iterdir() if child.is_dir()):
         metrics_paths = {
-            method: sample_dir / method / "eval_metrics.json" for method in METHOD_DIRS
+            method: sample_dir / method_path / "eval_metrics.json"
+            for method, method_path in method_paths.items()
         }
         if not all(path.is_file() for path in metrics_paths.values()):
             continue
@@ -508,7 +574,7 @@ def plot_average_comparison(exp_root, output_name=PLOT_FILENAME):
         return None, "no sample contains metrics for both methods"
 
     averages = {}
-    for method in METHOD_DIRS:
+    for method in method_paths:
         group_averages = []
         for group_index in range(2):
             group_averages.append([
@@ -521,7 +587,7 @@ def plot_average_comparison(exp_root, output_name=PLOT_FILENAME):
     output_path = exp_root / output_name
     plot_comparison_values(
         averages,
-        f"Average sim3 vs sim3+rig_aware — {len(sample_values)} datasets",
+        f"Average method results — {len(sample_values)} datasets",
         output_path,
     )
     return output_path, None
@@ -533,7 +599,8 @@ def parse_args():
         "--exp",
         default=DEFAULT_EXP_NAME,
         help=(
-            "Experiment path (for example exps/waymo-multiview/2026-07-22-21-39-05/) "
+            "Experiment path (for example "
+            "exps/waymo-multiview/improve-rre/joint-visual-multiscale/) "
             "or a directory name under exps/waymo-multiview/."
         ),
     )
@@ -583,12 +650,25 @@ def main():
             child.name
             for child in sorted(exp_root.iterdir())
             if child.is_dir()
-            and any((child / method).is_dir() for method in METHOD_DIRS)
+            and (
+                (child / "eval_metrics.json").is_file()
+                or any(
+                    candidate.is_dir()
+                    and (candidate / "eval_metrics.json").is_file()
+                    for candidate in child.iterdir()
+                )
+            )
         ]
         if not SEQUENCES:
             raise SystemExit(f"No evaluated nuScenes scenes found in: {exp_root}")
 
-    method_pose_reports, method_recon_reports = build_method_reports(exp_root)
+    method_paths = discover_method_paths(exp_root)
+    if not method_paths:
+        raise SystemExit(f"No eval_metrics.json files found in: {exp_root}")
+
+    method_pose_reports, method_recon_reports = build_method_reports(
+        exp_root, method_paths
+    )
     include_baselines = dataset == "waymo"
     pose_report = build_pose_report(method_pose_reports, include_baselines)
     recon_report = build_recon_report(method_recon_reports, include_baselines)
@@ -613,14 +693,20 @@ def main():
     if not args.no_plots:
         print("\nComparison plots:")
         for sample_dir, output_path, reason in generate_comparison_plots(
-            exp_root, args.plot_filename
+            exp_root,
+            output_name=args.plot_filename,
+            method_paths=method_paths,
         ):
             if output_path is None:
                 print(f"  SKIP {sample_dir.name}: {reason}")
             else:
                 print(f"  {output_path}")
 
-        average_path, reason = plot_average_comparison(exp_root, args.plot_filename)
+        average_path, reason = plot_average_comparison(
+            exp_root,
+            output_name=args.plot_filename,
+            method_paths=method_paths,
+        )
         if average_path is None:
             print(f"  SKIP average: {reason}")
         else:
