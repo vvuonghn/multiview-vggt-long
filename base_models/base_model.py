@@ -213,6 +213,155 @@ class VGGTAdapter(Base3DModel):
         }
 
 
+def _unproject_depth_to_world(depth, world_to_camera, intrinsic):
+    """Unproject batched depth maps using OpenCV W2C camera matrices."""
+    depth_z = depth[..., 0]
+    batch_size, num_frames, height, width = depth_z.shape
+    y, x = torch.meshgrid(
+        torch.arange(height, device=depth.device, dtype=depth.dtype),
+        torch.arange(width, device=depth.device, dtype=depth.dtype),
+        indexing="ij",
+    )
+    x = x.view(1, 1, height, width).expand(batch_size, num_frames, -1, -1)
+    y = y.view(1, 1, height, width).expand(batch_size, num_frames, -1, -1)
+    fx = intrinsic[..., 0, 0, None, None]
+    fy = intrinsic[..., 1, 1, None, None]
+    cx = intrinsic[..., 0, 2, None, None]
+    cy = intrinsic[..., 1, 2, None, None]
+    camera_points = torch.stack(
+        ((x - cx) / fx * depth_z, (y - cy) / fy * depth_z, depth_z),
+        dim=-1,
+    )
+    rotation = world_to_camera[..., :3, :3]
+    translation = world_to_camera[..., :3, 3]
+    return torch.einsum(
+        "bsij,bshwj->bshwi",
+        rotation.transpose(-1, -2),
+        camera_points - translation[..., None, None, :],
+    )
+
+
+class VGGTOmegaAdapter(Base3DModel):
+    """Adapt official VGGT-Omega depth and camera outputs to this pipeline."""
+
+    def _import_official_package(self):
+        try:
+            from vggt_omega.models import VGGTOmega
+            return VGGTOmega
+        except ImportError:
+            repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            source_dir = os.path.join(repo_root, "third_party", "vggt-omega")
+            if os.path.isdir(source_dir) and source_dir not in sys.path:
+                sys.path.insert(0, source_dir)
+            try:
+                from vggt_omega.models import VGGTOmega
+                return VGGTOmega
+            except ImportError as exc:
+                raise ImportError(
+                    "VGGT-Omega is not installed. Run scripts/setup_vggt_omega.sh first."
+                ) from exc
+
+    def load(self):
+        print("Loading VGGT-Omega model...")
+        VGGTOmega = self._import_official_package()
+        checkpoint_path = self.config["Weights"]["VGGT-Omega"]
+        if not os.path.isfile(checkpoint_path):
+            raise FileNotFoundError(
+                f"VGGT-Omega checkpoint not found: {checkpoint_path}. "
+                "Request access to facebook/VGGT-Omega and run "
+                "scripts/setup_vggt_omega.sh after approval."
+            )
+        self.model = VGGTOmega().eval()
+        print(f"Loading weights from: {checkpoint_path}")
+        state_dict = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        self.model.load_state_dict(state_dict)
+        self.model = self.model.to(self.device)
+
+    def _preprocess(self, image_paths):
+        from vggt_omega.utils.load_fn import load_and_preprocess_images
+
+        omega_config = self.config.get("Model", {}).get("vggt_omega", {})
+        return load_and_preprocess_images(
+            image_paths,
+            mode=omega_config.get("preprocess_mode", "balanced"),
+            image_resolution=int(omega_config.get("image_resolution", 512)),
+        )
+
+    def _standardize_predictions(self, predictions, images):
+        from vggt_omega.utils.pose_enc import encoding_to_camera
+
+        world_to_camera, intrinsic = encoding_to_camera(
+            predictions["pose_enc"], predictions["images"].shape[-2:]
+        )
+        ones = torch.tensor(
+            [0, 0, 0, 1], dtype=world_to_camera.dtype, device=world_to_camera.device
+        ).view(1, 1, 1, 4)
+        ones = ones.expand(world_to_camera.shape[0], world_to_camera.shape[1], -1, -1)
+        world_to_camera_homo = torch.cat((world_to_camera, ones), dim=2)
+        world_points = _unproject_depth_to_world(
+            predictions["depth"], world_to_camera, intrinsic
+        )
+        return {
+            "world_points": world_points,
+            "world_points_conf": predictions["depth_conf"],
+            "extrinsic": torch.inverse(world_to_camera_homo),
+            "intrinsic": intrinsic,
+            "depth": predictions["depth"],
+            "depth_conf": predictions["depth_conf"],
+            "images": predictions.get("images", images),
+            "mask": None,
+        }
+
+    def _infer(self, images):
+        torch.cuda.empty_cache()
+        self._sync_if_cuda()
+        recon_start = time.perf_counter()
+        with torch.inference_mode():
+            predictions = self.model(images)
+        self._sync_if_cuda()
+        print(f"[Timing] VGGT-Omega reconstruction: {time.perf_counter() - recon_start:.3f}s")
+        returned = self._standardize_predictions(predictions, images)
+        torch.cuda.empty_cache()
+        return returned
+
+    def infer_chunk(self, image_paths: list) -> dict:
+        load_start = time.perf_counter()
+        images = self._preprocess(image_paths).to(self.device)
+        print(f"Loaded {len(images)} images for VGGT-Omega: {tuple(images.shape)}")
+        print(f"[Timing] load images: {time.perf_counter() - load_start:.3f}s")
+
+        restore_order = None
+        if self.config.get("Model", {}).get("reference_frame_mid", False):
+            mid_idx = len(images) // 2
+            images = torch.cat((images[mid_idx:mid_idx + 1], images[:mid_idx], images[mid_idx + 1:]), dim=0)
+            restore_order = list(range(1, mid_idx + 1)) + [0] + list(range(mid_idx + 1, len(images)))
+
+        returned = self._infer(images)
+        if restore_order is not None:
+            index = torch.tensor(restore_order, device=images.device)
+            for key, value in returned.items():
+                if isinstance(value, torch.Tensor) and value.ndim >= 2 and value.shape[1] == len(index):
+                    returned[key] = value.index_select(1, index)
+        return returned
+
+    def infer_chunks(self, image_path_chunks):
+        if not image_path_chunks:
+            return []
+        lengths = {len(paths) for paths in image_path_chunks}
+        if len(lengths) != 1:
+            raise ValueError(f"Batched VGGT-Omega chunks have different lengths: {sorted(lengths)}")
+        images = torch.stack([self._preprocess(paths) for paths in image_path_chunks], dim=0).to(self.device)
+        print(f"[Batch] VGGT-Omega input shape: {tuple(images.shape)}")
+        returned = self._infer(images)
+        chunk_predictions = []
+        for batch_idx in range(images.shape[0]):
+            chunk_predictions.append({
+                key: value[batch_idx].detach().cpu().numpy() if isinstance(value, torch.Tensor) else value
+                for key, value in returned.items()
+            })
+        return chunk_predictions
+
+
 # ===================== Pi3 Adapter =====================
 # Adapts Pi3 to the unified 3D inference interface.
 # =======================================================

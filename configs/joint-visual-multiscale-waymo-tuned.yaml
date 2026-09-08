@@ -1,0 +1,12 @@
+inherit_from: "configs/joint-visual-multiscale.yaml"
+
+# Final Waymo dataset configuration. The more aggressive lambda=8,
+# sigma=0.010 candidate won the development sequence but was rejected after
+# its seven-sequence mean RRE regressed, so the robust shared setting remains.
+Model:
+  rig_aware:
+    lambda_visual_rotation: 3.0
+    sigma_visual_rotation: 0.025
+    visual_rotation:
+      deltas: [1, 2, 4, 8]
+      min_inliers: 10

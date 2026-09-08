@@ -1,0 +1,6 @@
+inherit_from: "configs/joint-visual-multiscale.yaml"
+
+Model:
+  rig_aware:
+    visual_rotation:
+      deltas: [1, 2, 4, 8, 12]

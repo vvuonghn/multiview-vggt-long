@@ -1,0 +1,6 @@
+inherit_from: "configs/joint-visual-multiscale-nuscenes.yaml"
+
+Model:
+  rig_aware:
+    visual_rotation:
+      min_inliers: 20

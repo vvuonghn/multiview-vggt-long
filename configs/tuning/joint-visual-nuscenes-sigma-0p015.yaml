@@ -1,0 +1,5 @@
+inherit_from: "configs/joint-visual-multiscale-nuscenes.yaml"
+
+Model:
+  rig_aware:
+    sigma_visual_rotation: 0.015

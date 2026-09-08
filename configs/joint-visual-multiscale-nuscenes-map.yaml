@@ -1,0 +1,8 @@
+inherit_from: "configs/joint-visual-multiscale-nuscenes-tuned.yaml"
+
+Weights:
+  model: "Map"
+
+Model:
+  # MapAnything predicts metric geometry, so align chunks in SE(3).
+  using_sim3: false

@@ -1,6 +1,7 @@
 Weights:
-  model: 'VGGT' # choose between 'VGGT' or 'Pi3' or 'Mapanything'
+  model: 'VGGT' # VGGT, VGGT-Omega, Pi3, or Map
   VGGT: './weights/model.pt'
+  VGGT-Omega: './weights/vggt_omega_1b_512.pt'
   Pi3: './weights/Pi3/model.safetensors'
   Map:  './weights/map_anything'
   DBoW: './weights/ORBvoc.txt'
@@ -8,6 +9,9 @@ Weights:
   DNIO: './weights/dinov2_vitb14_pretrain.pth'
 
 Model:
+  vggt_omega:
+    image_resolution: 512
+    preprocess_mode: balanced
   chunk_size: 60
   overlap: 30
   # continuous: classic boundary overlap

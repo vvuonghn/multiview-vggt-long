@@ -30,7 +30,7 @@ warnings.filterwarnings("ignore", message=r"xFormers is available.*", category=U
 from LoopModels.LoopModel import LoopDetector
 from LoopModelDBoW.retrieval.retrieval_dbow import RetrievalDBOW
 
-from base_models.base_model import VGGTAdapter,Pi3Adapter,MapAnythingAdapter
+from base_models.base_model import VGGTAdapter,VGGTOmegaAdapter,Pi3Adapter,MapAnythingAdapter
 from loop_utils.visual_util import segment_sky, download_file_from_url
 
 import numpy as np
@@ -277,6 +277,48 @@ def _preprocess_sky_mask_on_largest_canvas(image_path, canvas_size, final_hw, on
     return _preprocess_boolean_mask(canvas > 0, final_hw, target_size=target_size)
 
 
+def _preprocess_omega_boolean_mask(mask, final_hw, mode="balanced", image_resolution=512, patch_size=16):
+    """Apply the official VGGT-Omega crop, resize, and common-canvas padding."""
+    height, width = mask.shape[:2]
+    aspect_ratio = height / max(width, 1)
+    if aspect_ratio < 0.5:
+        crop_width = min(width, max(1, int(round(height / 0.5))))
+        left = max((width - crop_width) // 2, 0)
+        mask = mask[:, left:left + crop_width]
+    elif aspect_ratio > 2.0:
+        crop_height = min(height, max(1, int(round(width * 2.0))))
+        top = max((height - crop_height) // 2, 0)
+        mask = mask[top:top + crop_height]
+
+    height, width = mask.shape[:2]
+    aspect_ratio = height / max(width, 1)
+    if mode == "balanced":
+        token_number = (image_resolution // patch_size) ** 2
+        width_patches = max(1, int(np.round(np.sqrt(token_number / aspect_ratio))))
+        height_patches = max(1, int(np.round(token_number / width_patches)))
+        target_h, target_w = height_patches * patch_size, width_patches * patch_size
+    elif mode == "max_size":
+        if aspect_ratio >= 1.0:
+            target_h = image_resolution
+            target_w = max(patch_size, int(np.round(image_resolution / aspect_ratio / patch_size)) * patch_size)
+        else:
+            target_w = image_resolution
+            target_h = max(patch_size, int(np.round(image_resolution * aspect_ratio / patch_size)) * patch_size)
+    else:
+        raise ValueError(f"Unsupported VGGT-Omega preprocess mode: {mode}")
+
+    resized = cv2.resize(mask.astype(np.uint8), (target_w, target_h), interpolation=cv2.INTER_NEAREST).astype(bool)
+    final_h, final_w = final_hw
+    pad_h, pad_w = final_h - target_h, final_w - target_w
+    if pad_h < 0 or pad_w < 0:
+        return cv2.resize(resized.astype(np.uint8), (final_w, final_h), interpolation=cv2.INTER_NEAREST).astype(bool)
+    return np.pad(
+        resized,
+        ((pad_h // 2, pad_h - pad_h // 2), (pad_w // 2, pad_w - pad_w // 2)),
+        constant_values=False,
+    )
+
+
 def _compute_loose_alignment_conf_threshold(conf1, conf2, config):
     pointcloud_cfg = config.get("Model", {}).get("Pointcloud_Save", {})
     scale = float(pointcloud_cfg.get("align_conf_threshold_scale", 0.1))
@@ -411,9 +453,11 @@ class VGGT_Long:
 
         if self.config['Weights']['model'] == 'VGGT':
             self.model = ParallelVGGTAdapter(self.config)
+        elif self.config['Weights']['model'] == 'VGGT-Omega':
+            self.model = VGGTOmegaAdapter(self.config)
         elif self.config['Weights']['model'] == 'Pi3':
             self.model = Pi3Adapter(self.config)
-        elif self.config['Weights']['model'] == 'Mapanything':
+        elif self.config['Weights']['model'] in ('Map', 'Mapanything'):
             self.model = MapAnythingAdapter(self.config)
         else:
             raise ValueError(f"Unsupported model: {self.config['Weights']['model']}. ")
@@ -1216,13 +1260,29 @@ class VGGT_Long:
             return
 
         final_hw = conf.shape[-2:]
-        image_resolution = self.config.get("Model", {}).get("image_resolution")
-        canvas_size = (
-            tuple(int(v) for v in image_resolution)
-            if image_resolution is not None
-            else _get_largest_canvas_size(image_paths)
-        )
-        padding_mask = _preprocess_pad_to_largest_valid_masks(image_paths, final_hw, canvas_size=canvas_size)
+        model_name = self.config.get("Weights", {}).get("model")
+        if model_name == "VGGT-Omega":
+            omega_config = self.config.get("Model", {}).get("vggt_omega", {})
+            preprocess_mask = lambda mask: _preprocess_omega_boolean_mask(
+                mask,
+                final_hw,
+                mode=omega_config.get("preprocess_mode", "balanced"),
+                image_resolution=int(omega_config.get("image_resolution", 512)),
+            )
+            padding_masks = []
+            for path in image_paths:
+                with Image.open(path) as image:
+                    width, height = image.size
+                padding_masks.append(preprocess_mask(np.ones((height, width), dtype=bool)))
+            padding_mask = np.stack(padding_masks)
+        else:
+            image_resolution = self.config.get("Model", {}).get("image_resolution")
+            canvas_size = (
+                tuple(int(v) for v in image_resolution)
+                if image_resolution is not None
+                else _get_largest_canvas_size(image_paths)
+            )
+            padding_mask = _preprocess_pad_to_largest_valid_masks(image_paths, final_hw, canvas_size=canvas_size)
         if self.use_sky_mask:
             missing_sky_masks = [
                 image_path for image_path in image_paths
@@ -1238,10 +1298,19 @@ class VGGT_Long:
                         "skyseg.onnx",
                     )
                 self.skyseg_session = onnxruntime.InferenceSession("skyseg.onnx")
-            sky_masks = [
-                _preprocess_sky_mask_on_largest_canvas(image_path, canvas_size, final_hw, self.skyseg_session)
-                for image_path in image_paths
-            ]
+            if model_name == "VGGT-Omega":
+                sky_masks = []
+                for image_path in image_paths:
+                    sky_mask = _load_or_create_sky_mask(image_path, self.skyseg_session)
+                    sky_masks.append(
+                        np.ones(final_hw, dtype=bool)
+                        if sky_mask is None else preprocess_mask(sky_mask > 0)
+                    )
+            else:
+                sky_masks = [
+                    _preprocess_sky_mask_on_largest_canvas(image_path, canvas_size, final_hw, self.skyseg_session)
+                    for image_path in image_paths
+                ]
             valid_mask = padding_mask & np.stack(sky_masks, axis=0)
         else:
             valid_mask = padding_mask

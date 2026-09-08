@@ -241,9 +241,9 @@ def compute_avg(scores, metrics):
 
     for metric_idx in range(len(metrics)):
         values = [
-            scores[seq][metric_idx]
+            scores.get(seq)[metric_idx]
             for seq in SEQUENCES
-            if scores[seq] is not None
+            if scores.get(seq) is not None
         ]
         avg_values.append(sum(values) / len(values) if values else None)
 
@@ -257,7 +257,7 @@ def build_rows(report, metrics):
         row = [method_name]
 
         for seq in SEQUENCES:
-            values = scores[seq]
+            values = scores.get(seq)
             if values is None:
                 row.extend([None] * len(metrics))
             else:
@@ -645,22 +645,26 @@ def main():
         else "waymo"
     )
 
-    if dataset == "nuscenes":
-        SEQUENCES = [
-            child.name
-            for child in sorted(exp_root.iterdir())
-            if child.is_dir()
-            and (
-                (child / "eval_metrics.json").is_file()
-                or any(
-                    candidate.is_dir()
-                    and (candidate / "eval_metrics.json").is_file()
-                    for candidate in child.iterdir()
-                )
+    evaluated_samples = [
+        child.name
+        for child in sorted(exp_root.iterdir())
+        if child.is_dir()
+        and (
+            (child / "eval_metrics.json").is_file()
+            or any(
+                candidate.is_dir()
+                and (candidate / "eval_metrics.json").is_file()
+                for candidate in child.iterdir()
             )
-        ]
-        if not SEQUENCES:
-            raise SystemExit(f"No evaluated nuScenes scenes found in: {exp_root}")
+        )
+    ]
+    if not evaluated_samples:
+        raise SystemExit(f"No evaluated samples found in: {exp_root}")
+    SEQUENCES = (
+        evaluated_samples
+        if dataset == "nuscenes"
+        else [sample[:15] for sample in evaluated_samples]
+    )
 
     method_paths = discover_method_paths(exp_root)
     if not method_paths:

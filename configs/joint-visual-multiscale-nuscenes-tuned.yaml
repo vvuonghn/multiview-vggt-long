@@ -1,0 +1,8 @@
+inherit_from: "configs/joint-visual-multiscale-nuscenes.yaml"
+
+# Selected on NuScenes scenes 0003 and 0012. The stricter correspondence
+# support won the near-tied RRE candidates on Chamfer.
+Model:
+  rig_aware:
+    visual_rotation:
+      min_inliers: 20

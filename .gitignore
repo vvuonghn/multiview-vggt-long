@@ -214,6 +214,8 @@ logs/
 wandb/
 tensorboard/
 thirdparty/waymo-open-dataset/
+/third_party/vggt-omega/
+/third_party/map-anything/
 
 # Model weights, checkpoints, and large ML artifacts
 weights/

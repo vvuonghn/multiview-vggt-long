@@ -1,0 +1,6 @@
+inherit_from: "configs/joint-visual-multiscale.yaml"
+
+Model:
+  rig_aware:
+    lambda_visual_rotation: 8.0
+    sigma_visual_rotation: 0.010

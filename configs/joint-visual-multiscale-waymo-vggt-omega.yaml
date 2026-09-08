@@ -1,0 +1,5 @@
+inherit_from: "configs/joint-visual-multiscale-waymo-tuned.yaml"
+
+Weights:
+  model: "VGGT-Omega"
+

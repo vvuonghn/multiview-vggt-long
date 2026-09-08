@@ -30,7 +30,7 @@ warnings.filterwarnings("ignore", message=r"xFormers is available.*", category=U
 from LoopModels.LoopModel import LoopDetector
 from LoopModelDBoW.retrieval.retrieval_dbow import RetrievalDBOW
 
-from base_models.base_model import VGGTAdapter,Pi3Adapter,MapAnythingAdapter
+from base_models.base_model import VGGTAdapter,VGGTOmegaAdapter,Pi3Adapter,MapAnythingAdapter
 from loop_utils.visual_util import segment_sky, download_file_from_url
 
 import numpy as np
@@ -311,9 +311,11 @@ class VGGT_Long:
 
         if self.config['Weights']['model'] == 'VGGT':
             self.model = VGGTAdapter(self.config)
+        elif self.config['Weights']['model'] == 'VGGT-Omega':
+            self.model = VGGTOmegaAdapter(self.config)
         elif self.config['Weights']['model'] == 'Pi3':
             self.model = Pi3Adapter(self.config)
-        elif self.config['Weights']['model'] == 'Mapanything':
+        elif self.config['Weights']['model'] in ('Map', 'Mapanything'):
             self.model = MapAnythingAdapter(self.config)
         else:
             raise ValueError(f"Unsupported model: {self.config['Weights']['model']}. ")

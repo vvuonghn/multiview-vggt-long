@@ -1,0 +1,4 @@
+inherit_from: "configs/joint-visual-multiscale-nuscenes-tuned.yaml"
+
+Weights:
+  model: "Pi3"

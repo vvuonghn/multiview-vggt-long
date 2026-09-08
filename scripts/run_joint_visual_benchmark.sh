@@ -8,7 +8,7 @@ output_root="${3:?missing output root}"
 shift 3
 
 if [[ "${dataset}" == "waymo" ]]; then
-    data_root="data/waymo"
+    data_root="${WAYMO_DATA_ROOT:-data/waymo}"
     camera_order="FRONT,FRONT_LEFT,FRONT_RIGHT,SIDE_LEFT,SIDE_RIGHT"
     traj_camera="FRONT"
 elif [[ "${dataset}" == "nuscenes" ]]; then

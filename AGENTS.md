@@ -146,3 +146,32 @@ scenes, mean ATE changed from `0.85568` to `0.83412` (`-2.52%`), RTE from
 (`-29.66%`), and Chamfer from `0.89665` to `0.87872` (`-2.00%`). RRE improved
 on 7/7 scenes, so this method is eligible to be the shared default. Outputs are
 in `exps/nuscenes-multiview/improve-rre/joint-visual-multiscale/`.
+
+### Dataset-specific hyperparameter search (2026-09-07)
+
+Waymo was tuned first on development sequence `3461811179177118163`. The
+search varied `lambda_visual_rotation` (`1.5`, `3`, `5`, `8`),
+`sigma_visual_rotation` (`0.005`, `0.0075`, `0.010`, `0.015`, `0.025`,
+`0.040`), and temporal deltas (`[1,2,4]`, `[1,2,4,8]`,
+`[1,2,4,8,12]`). The strongest development candidate used lambda `8` and
+sigma `0.010` (ATE `1.49343`, RTE `0.69225`, RRE `0.05066`, Chamfer
+`1.01043`). On all seven Waymo sequences it overfit: mean RRE was `0.09011`,
+worse than `0.08549` for lambda `3`, sigma `0.025`. It was rejected. The
+dataset-wide Waymo winner therefore remains lambda `3`, sigma `0.025`, deltas
+`[1,2,4,8]`, and `min_inliers=10`.
+
+Only after the Waymo gate completed, NuScenes was tuned on scenes `scene-0003`
+and `scene-0012`. The search varied lambda (`1.5`, `3`, `5`), sigma (`0.015`,
+`0.025`, `0.040`), temporal deltas (`[1,2,4]`, `[1,2,4,8]`,
+`[1,2,4,8,12]`), their strongest combination, and minimum inlier support.
+With all RRE results within the `0.01` tie band, `min_inliers=20` won the
+tuning-set Chamfer tie-break. Frozen evaluation over all seven scenes yielded
+ATE `0.83458`, RTE `0.31359`, RRE `0.14756`, and Chamfer `0.87870`. The shared
+`min_inliers=10` configuration yielded ATE `0.83412`, RTE `0.31364`, RRE
+`0.14736`, and Chamfer `0.87872`. Per the stated tie-break, the NuScenes-specific
+winner is `min_inliers=20`, but the gain is negligible and should not be
+described as a material improvement.
+
+All tuning outputs, including rejected candidates, are retained under
+`exps/waymo-multiview/improve-rre/tuning-joint-visual/` and
+`exps/nuscenes-multiview/improve-rre/tuning-joint-visual/`.
