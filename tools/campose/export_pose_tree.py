@@ -31,6 +31,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pose-path", type=Path, help="Export one camera_poses_all_views.txt file")
     parser.add_argument("--dataset", choices=("waymo", "nuscenes"))
     parser.add_argument("--method-prefix")
+    parser.add_argument(
+        "--gt-dir",
+        type=Path,
+        help="GT scene directory. Only valid with --pose-path.",
+    )
+    parser.add_argument(
+        "--intrinsics-dir",
+        type=Path,
+        help="Directory containing intrinsic_all_views.txt. Only valid with --pose-path.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Output PLY path. Defaults to pose_vs_GT_mesh.ply beside --pose-path.",
+    )
     parser.add_argument("--step", type=int, default=5, help="Draw cameras every N frames")
     parser.add_argument("--frustum-length", type=float, default=3.5)
     parser.add_argument("--camera-radius", type=float, default=0.15)
@@ -177,7 +192,14 @@ def frustum(pose: np.ndarray, intrinsic: np.ndarray, length: float) -> np.ndarra
     return local @ pose[:3, :3].T + pose[:3, 3]
 
 
-def render(path: Path, gt_dir: Path, intrinsic_dir: Path, cameras: tuple[str, ...], args) -> Path:
+def render(
+    path: Path,
+    gt_dir: Path,
+    intrinsic_dir: Path,
+    cameras: tuple[str, ...],
+    args: argparse.Namespace,
+    output: Path | None = None,
+) -> Path:
     gt = load_gt(gt_dir, cameras)
     poses = align_to_gt(load_prediction(path, len(cameras)), gt)
     intrinsics = load_intrinsics(path.parent, intrinsic_dir, len(cameras))
@@ -196,7 +218,7 @@ def render(path: Path, gt_dir: Path, intrinsic_dir: Path, cameras: tuple[str, ..
             vertices = frustum(poses[frame, index], intrinsics[index], args.frustum_length)
             for a, b in edges:
                 mesh.cylinder(vertices[a], vertices[b], args.camera_radius, COLORS[camera])
-    output = path.parent / "pose_vs_GT_mesh.ply"
+    output = output or path.parent / "pose_vs_GT_mesh.ply"
     mesh.write(output, [f"method: {path.parent.name}", f"camera_order: {','.join(cameras)}",
                         "prediction trajectory: black; GT trajectory: green",
                         "prediction Sim3-aligned to GT using FRONT trajectory"])
@@ -205,6 +227,8 @@ def render(path: Path, gt_dir: Path, intrinsic_dir: Path, cameras: tuple[str, ..
 
 def main() -> None:
     args = parse_args()
+    if not args.pose_path and (args.gt_dir or args.intrinsics_dir or args.output):
+        raise ValueError("--gt-dir, --intrinsics-dir, and --output require --pose-path")
     if args.step < 1 or min(args.frustum_length, args.camera_radius,
                             args.trajectory_radius, args.body_radius) <= 0:
         raise ValueError("--step and all mesh dimensions must be positive")
@@ -220,14 +244,16 @@ def main() -> None:
     for number, path in enumerate(paths, 1):
         dataset, scene, method = path.parts[-4:-1]
         if dataset == "waymo":
-            cameras, gt_dir = WAYMO_CAMERAS, repo / "data" / "waymo" / scene
+            cameras, default_gt_dir = WAYMO_CAMERAS, repo / "data" / "waymo" / scene
         elif dataset == "nuscenes":
-            cameras, gt_dir = NUSCENES_CAMERAS, Path("/home/dal812658/work/data/nuscenes") / scene
+            cameras, default_gt_dir = NUSCENES_CAMERAS, repo / "data" / "nuscenes" / scene
         else:
             raise ValueError(f"Unsupported dataset: {dataset}")
         model = "VGGT-Omega" if "Omega" in method else "VGGT"
-        intrinsics = repo / "exps" / f"{dataset}-multiview" / model / scene
-        output = render(path, gt_dir, intrinsics, cameras, args)
+        default_intrinsics = repo / "exps" / f"{dataset}-multiview" / model / scene
+        gt_dir = args.gt_dir.resolve() if args.gt_dir else default_gt_dir
+        intrinsics = args.intrinsics_dir.resolve() if args.intrinsics_dir else default_intrinsics
+        output = render(path, gt_dir, intrinsics, cameras, args, args.output)
         print(f"[{number}/{len(paths)}] {dataset}/{scene}/{method} -> {output}", flush=True)
 
 

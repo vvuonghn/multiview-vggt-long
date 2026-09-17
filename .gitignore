@@ -213,6 +213,8 @@ runs/
 logs/
 wandb/
 tensorboard/
+tools/campose/Pose/
+tools/*.png
 thirdparty/waymo-open-dataset/
 /third_party/vggt-omega/
 /third_party/map-anything/

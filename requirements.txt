@@ -3,6 +3,13 @@ Pillow
 huggingface_hub
 einops
 safetensors
+matplotlib
+open3d
+opencv-python
+plyfile
+pykdtree
+PyYAML
+scipy
 
 numba==0.61.2
 
@@ -11,7 +18,7 @@ pyparsing
 importlib_metadata
 
 xformers == 0.0.28.post3
-faiss-gpu
+faiss-cpu
 pandas
 prettytable
 pytorch-lightning

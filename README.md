@@ -1,321 +1,307 @@
 <p align="center">
-<p align="center">
-<h1 align="center">VGGT-Long: Chunk it, Loop it, Align it, Pushing VGGT's Limits on Kilometer-scale Long RGB Sequences</h1>
-      <strong><h4 align="center"><a href="https://arxiv.org/abs/2507.16443" target="_blank">Paper</a> | <a href="http://xhslink.com/o/7p42O3mRctf" target="_blank">RedNote</a> | <a href="https://www.youtube.com/watch?v=xeRQGerAYOs" target="_blank">YouTube</a></h4></strong>
-      <h4 align="center"><i>Related Repo</i>:  <a href="https://github.com/DengKaiCQ/Pi-Long" target="_blank">Pi-Long</a> | <a href="https://github.com/ByteDance-Seed/Depth-Anything-3/blob/main/da3_streaming/README.md" target="_blank">DA3-Streaming</a> | <a href="https://github.com/msilaev/VGGT-Long-Gsplat" target="_blank">VGGT-Long-Gsplat</a> </h4> 
+  <h1 align="center">VGGT-Long: Multi-camera Waymo and NuScenes Pipeline</h1>
+  <p align="center">
+    <a href="https://arxiv.org/abs/2507.16443">Paper</a> ·
+    <a href="https://www.youtube.com/watch?v=xeRQGerAYOs">Video</a>
+  </p>
 </p>
 
+This repository reconstructs long synchronized camera sequences with VGGT,
+VGGT-Omega, Pi3, or MapAnything. The maintained benchmark pipeline supports
+Waymo Open Dataset and NuScenes, performs trajectory and point-cloud
+evaluation, and exports camera-pose visualizations.
 
+The estimator never reads ground-truth camera poses or LiDAR. Ground truth is
+used only by the evaluation and visualization commands.
 
-This repository contains the source code for our work:
+## Installation
 
-[VGGT-Long: Chunk it, Loop it, Align it, Pushing VGGT's Limits on Kilometer-scale Long RGB Sequences](https://arxiv.org/abs/2507.16443)
+The reference environment uses Python 3.10, PyTorch 2.5.1, CUDA 11.8, and a
+24 GiB GPU.
 
-**Abstrat:** Foundation models for 3D vision have recently demonstrated remarkable capabilities in 3D perception. However, extending these models to large-scale RGB stream 3D reconstruction remains challenging due to memory limitations. In this work, we propose **VGGT-Long**, a simple yet effective system that pushes the limits of monocular 3D reconstruction to **kilometer-scale, unbounded outdoor environments**. Our approach addresses the scalability bottlenecks of existing models through a chunk-based processing strategy combined with overlapping alignment and lightweight loop closure optimization. Without requiring camera calibration, depth supervision or model retraining, VGGT-Long achieves trajectory and reconstruction performance comparable to traditional methods. We evaluate our method on KITTI, Waymo, and Virtual KITTI datasets. VGGT-Long not only runs successfully on long RGB sequences where foundation models typically fail, but also produces accurate and consistent geometry across various conditions. Our results highlight the potential of leveraging foundation models for scalable monocular 3D scene in real-world settings, especially for autonomous driving scenarios.
+```bash
+git clone <repository-url> multiview-vggt-long
+cd multiview-vggt-long
 
-https://github.com/user-attachments/assets/1eadd48d-c2b7-4927-a61a-104240121064
-
-https://github.com/user-attachments/assets/9c338fcf-3211-4957-8fb4-1ae1c4833757
-
-https://github.com/user-attachments/assets/c7b9872c-f4ce-4a4e-911a-6ddcf039f871
-
-![overview](./assets/overview.png)
-![method](./assets/method.png)
-![details](./assets/details.png)
-
-
-### **News**
-
-`[31 Jan 2026]` Accepted by ICRA 26, See you in Vienna.
-
-`[11 Dec 2025]` Released the [DA3-Streaming](https://github.com/ByteDance-Seed/Depth-Anything-3/blob/main/da3_streaming/README.md).
-
-`[04 Sep 2025]` Released the [Pi-Long](https://github.com/DengKaiCQ/Pi-Long).
-
-`[22 Jul 2025]` Arxiv submitted.
-
-### **Updates**
-
-`[12 Dec 2025]` 1. We refactored the original architecture to support arbitrary foundation models, including `VGGT`, `Pi3`, and `MapAnything`. The current pipeline can be extended to future 3D foundation models easily. 2. Leveraging `MapAnything`'s multimodal inputs and its ability to predict metric/real scale, `Map-Long` achieved a great performance in the setting of metric scale with $\text{SE}(3)$ alignment.
-
-`[05 Nov 2025]` We have uploaded the input images captured by a mobile phone in the demo on Google Drive, as we have noticed that such complex large-scale scenes seem to be quite rare on other public datasets if you need them for your own demo. See part "Self-Collected Dataset Used in Demo Video" in `README.md`.
-
-`[08 Oct 2025]` 1. We have updated the $\text{SE}(3)$ alignment, which you can enable in the `config.yaml` file. Recent developments in 3D models like [MapAnything](https://arxiv.org/abs/2509.13414) now support metric scale. Under such metric scale, using 6-DoF $\text{SE}(3)$ alignment will be more stable than 7-DoF $\text{SIM}(3)$ alignment. If you are using such models, we provide a code reference for $\text{SE}(3)$ alignment. 2. We have fixed a bug in the `vectorized_reservoir_sampling` function in `loop_utils/sim3utils.py`. Special thanks to [@Horace89](https://github.com/Horace89) for the assistance!
-
-`[22 Sep 2025]` We uploaded the demo video on [RedNote](http://xhslink.com/o/7p42O3mRctf) (and we also uploaded it on [Youtube](https://www.youtube.com/watch?v=xeRQGerAYOs) later on `06 Oct 2025`). 
-
-`[04 Sep 2025]` We have developed [Pi-Long](https://github.com/DengKaiCQ/Pi-Long) as a complementary project to `Pi3` and `VGGT-Long`. Benefiting from `Pi3`'s outstanding performance, `Pi-Long` performs even better at the kilometer scale. Feel free to check it out.
-
-`[02 Aug 2025]` Updated the licensing terms of `VGGT-Long` to reflect the upstream dependency license (See [VGGT](https://github.com/facebookresearch/vggt) for the changes). Please see the [License Section](#license) for full details.
-
-`[30 Jul 2025]` Chunk Align speed up (`0.273 s/iter`$\rightarrow$`0.175 s/iter` on my machine).
-
-`[23 Jul 2025]` Fixed some bugs in `scripts/download_weights.sh`.
-
-`[22 Jul 2025]` Arxiv submitted.
-
-`[15 Jul 2025]` To help you better understand our project, we have updated some visualizations.
-
-`[14 Jun 2025]` GitHub code release.
-
-##  Setup, Installation & Running
-
-### 🖥️ 1 - Hardware and System Environment 
-
-This project was developed, tested, and run in the following hardware/system environment
-
-```
-Hardware Environment：
-    CPU(s): Intel Xeon(R) Gold 6128 CPU @ 3.40GHz × 12
-    GPU(s): NVIDIA RTX 4090 (24 GiB VRAM)
-    RAM: 67.0 GiB (DDR4, 2666 MT/s)
-    Disk: Dell 8TB 7200RPM HDD (SATA, Seq. Read 220 MiB/s)
-
-System Environment：
-    Linux System: Ubuntu 22.04.3 LTS
-    CUDA Version: 11.8
-    cuDNN Version: 9.1.0
-    NVIDIA Drivers: 555.42.06
-    Conda version: 23.9.0 (Miniconda)
-```
-
-### 📦 2 - Environment Setup 
-
-**Note:** This repository contains a significant amount of `C++` code, but our goal is to make it as out-of-the-box usable as possible for researchers, as many deep learning researchers may not be familiar with `C++` compilation. Currently, the code for `VGGT-Long` can run in a **pure Python environment**, which means you can skip all the `C++` compilation steps in the `README`.
-
-#### Step 1: Dependency Installation
-
-Creating a virtual environment using conda (or miniconda),
-
-```cmd
-conda create -n vggt-long python=3.10.18
+conda create -n vggt-long python=3.10
 conda activate vggt-long
-# pip version created by conda: 25.1
-```
 
-Next, install `PyTorch`,
-
-```cmd
-pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu118
-# Verified to work with CUDA 11.8 and torch 2.5.1
-```
-
-Install other requirements,
-
-```cmd
+pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 \
+  --index-url https://download.pytorch.org/whl/cu118
 pip install -r requirements.txt
+bash scripts/download_weights.sh
 ```
 
-#### Step 2: Weights Download
+To use VGGT-Omega, install its pinned source revision and gated checkpoint:
 
-Download all the pre-trained weights needed(Download weights for VGGT, Pi3, and MapAnything by default.):
-
-```cmd
-bash ./scripts/download_weights.sh
+```bash
+bash scripts/setup_vggt_omega.sh
 ```
 
-You can skip the next two steps if you would like to run `VGGT-Long` in pure `Python`.
+The pure-Python Sim3 solver works without compiling the optional C++ modules.
+A run needs substantial temporary disk space because chunk predictions are
+stored on disk before fusion.
 
-#### Step 3 (Optional) : Compile Loop-Closure Correction Module
+## Data
 
-We provide a Python-based Sim3 solver, so `VGGT-Long` can run the loop closure correction solving without compiling `C++` code. However, we still recommend installing the `C++` solver as it is more **stable and faster**.
+Both datasets must be converted to this scene layout:
 
-```cmd
-python setup.py install
+```text
+data/<dataset>/<scene>/
+├── image/<camera>/*.{jpg,png}
+├── cam2world/<camera>/*.txt
+├── intrinsic/<camera>.txt
+├── lidar/*.bin
+└── points3d.ply
 ```
 
-We made a simple figure (below) to help you better understanding the Sec 3.2 in paper.
+Images, poses, and LiDAR frames must use matching, lexicographically sortable
+names. `cam2world` and `points3d.ply` are evaluation-only.
 
-![loop](./assets/loop_chunk.png)
+### Waymo
 
-#### Step 4 (Optional) : Compile `DBoW` Loop-Closure Detection Module
+1. Accept the Waymo Open Dataset terms and install/authenticate the Google
+   Cloud CLI.
+2. Download the required camera-label TFRecords from the
+   [Waymo Open Dataset v1.4.3 bucket](https://console.cloud.google.com/storage/browser/waymo_open_dataset_v_1_4_3/individual_files).
+3. Extract them to the repository layout.
 
-The VPR Model of `DBoW` is for performing VPR Model inference with CPU-only. You can skip this step.
+The Waymo TensorFlow wheel has strict dependency pins, so use a separate data
+conversion environment. Reconstruction still runs in `vggt-long`:
 
-<details>
-  <summary><strong>See details</a></strong></summary>
-
-Install the `OpenCV C++ API`.
-
-
-```cmd
-sudo apt-get install -y libopencv-dev
+```bash
+conda create -n waymo-extract python=3.10
+conda activate waymo-extract
+pip install waymo-open-dataset-tf-2-12-0==1.6.7 Pillow tqdm
 ```
 
-Install `DBoW2`
+Example for the development sequence:
 
-```cmd
-cd DBoW2
-mkdir -p build && cd build
-cmake ..
-make
-sudo make install
-cd ../..
+```bash
+mkdir -p data/waymo-raw
+
+gcloud storage cp \
+  "gs://waymo_open_dataset_v_1_4_3/individual_files/training/segment-3461811179177118163*_with_camera_labels.tfrecord" \
+  data/waymo-raw/
+
+python process_data/extract_waymo_multi-cpus_TALO.py \
+  --data_root data/waymo-raw \
+  --target_dir data/waymo \
+  --workers 12 \
+  --tf_threads 1 \
+  --sky_masks_source_dir ""
 ```
 
-Install the image retrieval
+Use `--scene_indices` when the raw directory contains more TFRecords than you
+want to convert. The maintained Waymo benchmark sequences are listed in
+[AGENTS.md](./AGENTS.md).
 
-```cmd
-pip install ./DPRetrieval
+### NuScenes
+
+1. Create a NuScenes account, accept its terms, and download the trainval
+   metadata and all trainval sensor blobs from the
+   [official NuScenes download page](https://www.nuscenes.org/nuscenes#download).
+2. Extract the archives into one NuScenes dataroot; it must contain
+   `v1.0-trainval/`, `samples/`, `sweeps/`, and `maps/`.
+3. Install the devkit and run the included converter.
+
+```bash
+pip install nuscenes-devkit
+
+python process_data/extract_nuscenes_TALO.py \
+  --data-root /path/to/nuscenes \
+  --target-dir data/nuscenes \
+  --version v1.0-trainval \
+  --scenes scene-0003 scene-0012 scene-0013 scene-0036 \
+           scene-0039 scene-0092 scene-0094
 ```
 
-</details>
+The converter writes synchronized six-camera keyframes, camera intrinsics,
+evaluation poses, world-frame LiDAR, `GT_points.npz`, and `points3d.ply`.
 
-#### Step 5 (Optional) : Install mapanything as a package into the  vggt-long environment,if you want to use mapanything.[Link](https://github.com/facebookresearch/map-anything?tab=readme-ov-file#installation)
+## Run, evaluate, and visualize one scene
 
-### 🚀 3 - Running the code
+`run_single.sh` performs the complete workflow without deleting
+artifacts:
 
+1. reconstruct the scene;
+2. save poses, intrinsics, and the fused point cloud;
+3. compute ATE, RTE, RRE, accuracy, completeness, and Chamfer;
+4. save trajectory plots and PLY meshes;
+5. copy the all-camera pose result into `tools/campose/Pose`.
 
-```cmd
-python vggt_long.py --image_dir ./path_of_images
+Waymo must be run first. Do not use NuScenes for method selection or tuning;
+run the frozen Waymo winner on NuScenes only after the Waymo gate has passed.
+
+### Waymo example
+
+```bash
+CUDA_VISIBLE_DEVICES=0 \
+PYTHON_BIN=python \
+bash run_single.sh waymo 3461811179177118163 VGGT
 ```
 
-You can modify the parameters in the `configs/base_config.yaml` file. If you have created multiple yaml files to explore the effects of different parameters, you can specify the file path by adding `--config` to the command. For example:
+### NuScenes example
 
-```cmd
-python vggt_long.py --image_dir ./path_of_images --config ./configs/base_config.yaml
+After the Waymo winner is frozen:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 \
+PYTHON_BIN=python \
+bash run_single.sh nuscenes scene-0012 VGGT
 ```
 
-You can change the 'model' in config to use a different foundation model.
+Supported model names are `VGGT`, `VGGT-Omega`, `Pi3`, and `Map`.
+The script selects the corresponding final dataset-specific config. Override
+paths or a config without editing the script:
 
-You may run the following cmd if you got videos before `python vggt_long.py`.
-
-```
-mkdir ./extract_images
-ffmpeg -i your_video.mp4 -vf "fps=5,scale=518:-1" ./extract_images/frame_%06d.png
-```
-
-### 🛠️ 4 - Possible Problems You May Encounter
-
-You may encounter some problems. We have collected some questions and their solutions. If you encounter similar problems, you can refer to them.
-
-<details>
-  <summary><strong>See details</a></strong></summary>
-
-#### **a. Error about `libGL.so.1`.**
-
-The error comes from `opencv-python`, please run the following cmd to install the system dependencies.
-
-```cmd
-sudo apt-get install -y libgl1-mesa-glx
+```bash
+DATA_ROOT=/datasets/waymo \
+OUTPUT_ROOT=/results/waymo \
+POSE_OUTPUT_ROOT=/results/camera-poses \
+CONFIG=configs/tuning/joint-visual-waymo-pose-refusion.yaml \
+bash run_single.sh waymo 4058410353286511411 VGGT
 ```
 
+A completed run contains:
 
-#### **b. Unable to install faiss-gpu (which is used in Loop Closure)**
+```text
+exps/waymo-multiview/runs/VGGT/<scene>/
+├── camera_poses.txt
+├── camera_poses_all_views.txt
+├── intrinsic_all_views.txt
+├── eval_metrics.json
+├── eval_traj.png
+├── eval_traj.ply
+└── pcd/combined_pcd.ply
 
-for example,
-```cmd
-ERROR: Could not find a version that satisfies the requirement faiss-gpu (from versions: none)
-ERROR: No matching distribution found for faiss-gpu
+tools/campose/Pose/waymo/<scene>/VGGT/
+├── camera_poses_all_views.txt
+├── intrinsic_all_views.txt
+├── eval.json
+├── pose_vs_GT_mesh.ply
+└── trajectory_heatmap_2d.png
 ```
 
+For example, the requested Waymo visualization is saved as:
 
-To address this issue, you can modify the `requirements.txt` file as follows:
-
-```cmd
-...
-faiss-gpu -> faiss-gpu-cu11 or faiss-gpu-cu12
-...
+```text
+tools/campose/Pose/waymo/4058410353286511411/VGGT-Omega/pose_vs_GT_mesh.ply
 ```
 
-Then reinstall requirements:
+Set `RUN_OUTPUT_DIR` to evaluate and visualize an existing reconstruction.
+The runner reuses a completed reconstruction and existing metrics. It refuses
+to silently overwrite an incomplete output directory.
 
-```cmd
-pip install -r requirements.txt
+## Dataset runners
+
+The four execution entrypoints have distinct responsibilities:
+
+- `run_single.sh`: one dataset, scene, and model.
+- `run_waymo.sh`: all requested Waymo scenes and models.
+- `run_nuscenes.sh`: all requested NuScenes scenes for the frozen model(s).
+- `run_all.sh`: Waymo, winner selection, then the NuScenes gate.
+
+Run one complete dataset independently with environment filters:
+
+```bash
+MODELS="VGGT VGGT-Omega" \
+WAYMO_SCENES="3461811179177118163 4058410353286511411" \
+bash run_waymo.sh
+
+NUSCENES_MODELS="VGGT" \
+NUSCENES_SCENES="scene-0003 scene-0012" \
+bash run_nuscenes.sh
 ```
 
-You can also find some alternative solutions at this link ([Stackoverflow](https://stackoverflow.com/questions/78200859/how-can-i-install-faiss-gpu)).
+## Full Waymo-to-NuScenes benchmark
 
-If this problem still remains unsolved. You may consider proceeding to Step 4 in the Environment Setup.
+The full runner enforces the repository experiment protocol: all requested
+Waymo candidates are evaluated first, the 10% regression gate selects exactly
+one winner, and only that frozen winner runs on NuScenes.
 
-
-#### **c. Module `torch` has no attribute `uint64`.**
-
-Checking [#21](https://github.com/DengKaiCQ/VGGT-Long/issues/21), you could downgrade the library `safetensors` to `0.5.3`.
-
-#### **d. Significant drift occurred in the video we recorded with our own mobile device?**
-
-
-This issue is likely caused by either minimal movement in your video or an excessively high frame rate, leading to accumulated drift. We have observed that with very dense input where movement between consecutive frames is small, the model's drift can increase to noticeable levels. You could try extracting video frames at a lower frame rate, such as `1fps` (this is similar to keyframe processing in Visual SLAM):
-
-```cmd
-ffmpeg -i your_video.mp4 -vf "fps=1,scale=518:-1" ./extract_images/frame_%06d.png
+```bash
+PYTHON_BIN=python \
+CUDA_VISIBLE_DEVICES=0 \
+MODELS="VGGT VGGT-Omega Pi3 Map" \
+WAYMO_DATA_ROOT=data/waymo \
+NUSCENES_DATA_ROOT=data/nuscenes \
+WAYMO_BASELINE_ROOT=exps/waymo-multiview/baseline \
+NUSCENES_BASELINE_ROOT=exps/nuscenes-multiview/baseline \
+bash run_all.sh
 ```
 
-You may also consider switching to `Pi-Long` / `Map-Long` / `DA3-Long`, as better base models can help mitigate this issue to some extent.
+Optional controls:
 
-Please ensure that the videos you record are free from motion blur, as the base model currently handles motion blur with limited stability.  
+```bash
+WAYMO_SCENES="3461811179177118163 4058410353286511411"
+NUSCENES_SCENES="scene-0003 scene-0012"
+WAYMO_OUTPUT_ROOT=/results/waymo
+NUSCENES_OUTPUT_ROOT=/results/nuscenes
+POSE_OUTPUT_ROOT=/results/camera-poses
+```
 
-- Record at higher frame rates (e.g., 60 FPS) to reduce exposure time per frame
-- Use a camera stabilizer or enable stabilization features
-- Prefer wide-angle lenses, which exhibit less apparent blur from camera shake due to their larger field of view
-- Ensure adequate lighting in dark environments to prevent the camera from increasing shutter time
-- If familiar with photography, use professional mode to increase shutter speed while widening the aperture and increasing ISO
+Each baseline root must contain
+`<MODEL>/<SCENE>/eval_metrics.json`. The runner retains reconstruction,
+evaluation, and visualization artifacts. It does not delete incomplete runs.
 
-</details>
+## Standalone evaluation
 
-### 🚨 5 - Important Notice: Memory Management & Requirements
+Use this when a reconstruction already exists:
 
-In long-sequence scenarios, addressing CPU memory and GPU memory limitations has always been a core challenge. VGGT-Long resolves **GPU** memory limitations encountered by VGGT through chunk-based input partitioning. As for **CPU** memory constraints, we achieve lower CPU memory usage by storing intermediate results on the **disk** (the consequences of CPU memory overflow are far more severe than GPU issues, while GPU OOM may simply terminate the program, **CPU OOM can cause complete system freeze**, which we absolutely want to avoid). VGGT-Long automatically retrieves locally stored intermediate results when needed. Upon completion, these temporary files are **automatically deleted** to prevent excessive disk space consumption. This implementation implies two key considerations:
+```bash
+python eval/eval_waymo.py \
+  --GT data/waymo/3461811179177118163 \
+  --pred exps/waymo-multiview/runs/VGGT/3461811179177118163 \
+  --report_dir exps/waymo-multiview/runs/VGGT/3461811179177118163 \
+  --config configs/tuning/joint-visual-waymo-pose-refusion.yaml \
+  --camera_order FRONT,FRONT_LEFT,FRONT_RIGHT,SIDE_LEFT,SIDE_RIGHT \
+  --traj_camera FRONT \
+  --eval_pcd --eval_traj --eval_all_cameras
+```
 
-1. Before running, **sufficient disk space** must be reserved (approximately 50GiB for 4500-frame KITTI 00 sequences, or ~5GiB for 300-frame short sequences);
+The evaluator writes `eval_metrics.json`, `eval_traj.png`, and
+`eval_traj.ply`. See `python eval/eval_waymo.py --help` for NuScenes
+camera overrides and other options.
 
-2. The actual runtime depends on your **disk I/O speed** and **memory-disk bandwidth**, which may vary significantly across different computer systems.
+## Standalone camera-pose visualization
 
-## Datasets
+```bash
+python tools/campose/export_pose_tree.py \
+  --pose-path tools/campose/Pose/waymo/4058410353286511411/VGGT-Omega/camera_poses_all_views.txt \
+  --gt-dir data/waymo/4058410353286511411 \
+  --intrinsics-dir tools/campose/Pose/waymo/4058410353286511411/VGGT-Omega
 
-Our test datasets are all sourced from publicly available autonomous driving datasets, and you can download them according to the official instructions.
+python tools/campose/plot_pose_tree_2d.py \
+  --pose-path tools/campose/Pose/waymo/4058410353286511411/VGGT-Omega/camera_poses_all_views.txt \
+  --gt-dir data/waymo/4058410353286511411 \
+  --show-cameras
+```
 
-**Waymo Open Dataset**: [Main page](https://waymo.com/open/), [V1.4.1](https://console.cloud.google.com/storage/browser/waymo_open_dataset_v_1_4_1). If you encounter any problems on Waymo, you can find the reference code at [#33](https://github.com/DengKaiCQ/VGGT-Long/issues/33) that might be helpful. We have noticed that different people seem to handle this dataset differently.
+The PLY contains the Sim3-aligned predicted trajectory, GT trajectory, and
+colored frustums for every camera. Alignment is visualization-only.
 
-**Virtual KITTI Dataset** (V1.3.1): [Link](https://europe.naverlabs.com/research/computer-vision/proxy-virtual-worlds-vkitti-1/)
+## Tests
 
-**KITTI Dataset Odometry Track**: [Link](https://www.cvlibs.net/datasets/kitti/eval_odometry.php)
-
-## Self-Collected Dataset Used in Demo Video
-
-We have uploaded our self-collected scenes used in the demo video to Google Drive, as we found it might be difficult to find similar complex scenarios, specifically, long sequences in large scene in other datasets. We have extracted rgb frames in png format from the original videos, which you can directly read.
-
-Initially, we intended to run the COLMAP on these scenes to provide you with a visual reference, as there is no GT after the scenes were captured. However, we found that COLMAP seems difficult to optimize in such large-scale scenario. We may update the reconstruction results from COLMAP as a visual reference later once we locate the bugs.
-
-Download link (~13 GiB): [Google Drive](https://drive.google.com/file/d/1HGiKp94lMh0bpQHHtasFnvZUmzF2d2S1/view?usp=sharing)
-
-COLAMP failed on my machine 🥺. If you succeed in getting it to work on these scenes with COLMAP, please contact me!
-
-There are 4 scenes in the zip file:
-
-![iphone](./assets/iphone_record.png)
-
-![game](./assets/game_record.png)
-
-## Acknowledgements
-
-Our project is based on [VGGT](https://github.com/facebookresearch/vggt), [DPV-SLAM](https://github.com/princeton-vl/DPVO), [GigaSLAM](https://github.com/DengKaiCQ/GigaSLAM). Our work would not have been possible without these excellent repositories.
+```bash
+python -m pytest -q
+bash -n run_single.sh run_waymo.sh run_nuscenes.sh run_all.sh
+```
 
 ## Citation
 
-If you find our work helpful, please consider citing:
-
-```
+```bibtex
 @misc{deng2025vggtlongchunkitloop,
-      title={VGGT-Long: Chunk it, Loop it, Align it -- Pushing VGGT's Limits on Kilometer-scale Long RGB Sequences}, 
-      author={Kai Deng and Zexin Ti and Jiawei Xu and Jian Yang and Jin Xie},
-      year={2025},
-      eprint={2507.16443},
-      archivePrefix={arXiv},
-      primaryClass={cs.CV},
-      url={https://arxiv.org/abs/2507.16443}, 
+  title={VGGT-Long: Chunk it, Loop it, Align it -- Pushing VGGT's Limits on Kilometer-scale Long RGB Sequences},
+  author={Kai Deng and Zexin Ti and Jiawei Xu and Jian Yang and Jin Xie},
+  year={2025},
+  eprint={2507.16443},
+  archivePrefix={arXiv},
+  primaryClass={cs.CV}
 }
 ```
 
 ## License
 
-The `VGGT-Long` codebase follows `VGGT`'s license, please refer to `./LICENSE.txt` for applicable terms. For commercial use, please follow the link [VGGT](https://github.com/facebookresearch/vggt) that should utilize the commercial version of the pre-trained weight. [Link of VGGT-1B-Commercial](https://huggingface.co/facebook/VGGT-1B-Commercial)
-
-## More Experiments
-
-![kitti](./assets/vkitti.png)
-![waymo1](./assets/waymo-1.png)
-![waymo2](./assets/waymo-2.png)
-![waymo3](./assets/waymo-3.png)
-![waymo4](./assets/waymo-4.png)
+This codebase follows the upstream VGGT license. See [LICENSE.txt](./LICENSE.txt)
+and the license terms of each optional foundation model before use.

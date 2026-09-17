@@ -46,6 +46,11 @@ def parse_args() -> argparse.Namespace:
         "--pose-root", type=Path,
         default=Path(__file__).resolve().parent / "Pose",
     )
+    parser.add_argument(
+        "--gt-dir",
+        type=Path,
+        help="GT scene directory. Only valid with --pose-path.",
+    )
     parser.add_argument("--dpi", type=int, default=220)
     parser.add_argument(
         "--angle-deg", type=float, default=200.0,
@@ -297,6 +302,8 @@ def render_one(
 
 def main() -> None:
     args = parse_args()
+    if args.gt_dir is not None and args.pose_path is None:
+        raise ValueError("--gt-dir requires --pose-path")
     if args.pose_path is not None:
         pose_paths = [args.pose_path.resolve()]
         if not pose_paths[0].is_file():
@@ -311,12 +318,13 @@ def main() -> None:
         dataset, scene, method = pose_path.parts[-4:-1]
         if dataset == "waymo":
             cameras = WAYMO_CAMERAS
-            gt_dir = repo / "data" / "waymo" / scene
+            default_gt_dir = repo / "data" / "waymo" / scene
         elif dataset == "nuscenes":
             cameras = NUSCENES_CAMERAS
-            gt_dir = Path("/home/dal812658/work/data/nuscenes") / scene
+            default_gt_dir = repo / "data" / "nuscenes" / scene
         else:
             raise ValueError(f"Unsupported dataset directory: {dataset}")
+        gt_dir = args.gt_dir.resolve() if args.gt_dir else default_gt_dir
         output = render_one(
             pose_path, gt_dir, cameras, args.dpi,
             angle_deg=args.angle_deg,

@@ -41,8 +41,8 @@ Các file chính:
 - `rig_aware/model.py`: khai báo biến tối ưu và toàn bộ loss.
 - `rig_aware/optimizer.py`: chia phase, chạy Adam, chọn checkpoint và ghi output.
 - `rig_aware/config.py`: giá trị mặc định.
-- `configs/multiview-waymo.yaml`: cấu hình thực nghiệm RRE-first cho Waymo và
-  cũng là base config mặc định của `run_nuscenes.sh`.
+- `configs/tuning/`: cấu hình cuối cho từng dataset và backbone, được chọn bởi
+  `run_single.sh`.
 - `tests/test_rig_aware_data.py`: test initialization và pose-graph data.
 - `tests/test_rig_aware_model.py`: test loss, convention SE(3) và objective.
 
@@ -1217,21 +1217,24 @@ max_body_rotation_delta_deg
 
 ## 34. Cách chạy
 
-Waymo:
+Một scene:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 bash run.bash
+CUDA_VISIBLE_DEVICES=0 bash run_single.sh waymo 3461811179177118163 VGGT
 ```
 
-Waymo và nuScenes:
+Toàn bộ Waymo hoặc NuScenes:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 bash run_overlap.sh
+CUDA_VISIBLE_DEVICES=0 bash run_waymo.sh
+NUSCENES_MODELS=VGGT CUDA_VISIBLE_DEVICES=0 bash run_nuscenes.sh
 ```
 
-`run_nuscenes.sh` mặc định lấy `configs/multiview-waymo.yaml` làm base rồi tạo
-một config tạm cho sáu camera nuScenes. Vì vậy các rig-aware weight RRE-first
-cũng được truyền sang nuScenes trừ khi `NUSCENES_BASE_CONFIG` được override.
+Chạy đúng protocol Waymo → chọn winner → NuScenes:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash run_all.sh
+```
 
 ## 35. Unit tests
 

@@ -1,4 +1,3 @@
-import numpy as np
 import argparse
 
 import os
@@ -33,8 +32,6 @@ from LoopModelDBoW.retrieval.retrieval_dbow import RetrievalDBOW
 from base_models.base_model import VGGTAdapter,VGGTOmegaAdapter,Pi3Adapter,MapAnythingAdapter
 from loop_utils.visual_util import segment_sky, download_file_from_url
 
-import numpy as np
-
 from loop_utils.sim3loop import Sim3LoopOptimizer
 from loop_utils.sim3utils import *
 from rig_aware.optimizer import optimize_rig_aware_from_runner
@@ -45,8 +42,6 @@ from PIL import Image
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-import sys
-
 from loop_utils.config_utils import load_config
 from pathlib import Path
 from utils.chunking import build_timestep_chunks, normalize_overlap_mode, shared_local_indices

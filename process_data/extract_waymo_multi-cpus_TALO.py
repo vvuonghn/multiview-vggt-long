@@ -15,6 +15,7 @@ import zipfile
 from io import BytesIO
 from glob import glob
 from os.path import join
+from pathlib import Path
 
 from tqdm import tqdm
 
@@ -25,8 +26,8 @@ try:
     from waymo_open_dataset import dataset_pb2
 except ImportError:
     raise ImportError(
-        'Please run "pip install waymo-open-dataset-tf-2-6-0" '
-        ">1.4.5 to install the official devkit first."
+        'Install the official devkit in a separate Python 3.10 environment with '
+        '"pip install waymo-open-dataset-tf-2-12-0==1.6.7 Pillow tqdm".'
     )
 
 import numpy as np
@@ -44,6 +45,7 @@ except ImportError:
 
 _WORKER_PROCESSOR = None
 _WORKER_DATASET_PB2 = None
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 WAYMO_CLASSES = ["unknown", "Vehicle", "Pedestrian", "Sign", "Cyclist"]
@@ -995,10 +997,14 @@ def parse_args():
     )
     ap.add_argument(
         "--data_root",
-        default="/home/vuongho/workplace/dataset/waymo_open_dataset_v_1_4_3",
+        default=str(REPO_ROOT / "data" / "waymo-raw"),
         help="Waymo data root containing .tfrecord files",
     )
-    ap.add_argument("--target_dir", default="Data/waymo", help="Output root")
+    ap.add_argument(
+        "--target_dir",
+        default=str(REPO_ROOT / "data" / "waymo"),
+        help="Output root",
+    )
     ap.add_argument(
         "--workers",
         type=int,
@@ -1051,7 +1057,7 @@ def parse_args():
     )
     ap.add_argument(
         "--sky_masks_source_dir",
-        default="/home/vuongho/workplace/TALO/Data/waymo",
+        default="",
         help=(
             "Optional source root containing per-scene sky_masks to copy into "
             "the extracted output. Use an empty string to skip."
@@ -1120,8 +1126,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-# python process_data/extract_waymo_multi-cpus_TALO.py \
-#     --data_root /home/vuongho/workplace/dataset/waymo_open_dataset_v_1_4_3 \
-#     --target_dir data/waymo \
-#     --workers 96 \
-#     --tf_threads 1

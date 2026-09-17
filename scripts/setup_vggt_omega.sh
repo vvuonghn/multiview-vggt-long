@@ -2,13 +2,13 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-python_bin="${PYTHON_BIN:-/home/dal812658/work/env/vggt-long/bin/python}"
+python_bin="${PYTHON_BIN:-python}"
 source_dir="${VGGT_OMEGA_SOURCE_DIR:-${repo_root}/third_party/vggt-omega}"
 checkpoint="${VGGT_OMEGA_CHECKPOINT:-${repo_root}/weights/vggt_omega_1b_512.pt}"
 revision="${VGGT_OMEGA_REVISION:-f6c3c5bb26cdaa2e1525e8f9d08acb74ebfcf447}"
 
-if [[ ! -x "${python_bin}" ]]; then
-    echo "Python environment is not executable: ${python_bin}" >&2
+if ! command -v "${python_bin}" >/dev/null 2>&1; then
+    echo "Python is not executable or not on PATH: ${python_bin}" >&2
     exit 1
 fi
 

@@ -1,7 +1,9 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-mkdir weights
-cd ./weights
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+mkdir -p "${repo_root}/weights"
+cd "${repo_root}/weights"
 
 # SALAD (~ 350 MiB)
 echo "Downloading SALAD weights..."

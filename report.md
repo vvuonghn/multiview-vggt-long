@@ -18,7 +18,7 @@ Báo cáo bám sát implementation hiện có trong repository này, đặc bi�
 - `rig_aware/model.py`: định nghĩa biến tối ưu và các thành phần loss;
 - `rig_aware/optimizer.py`: tối ưu theo nhiều phase và chọn checkpoint;
 - `scripts/refuse_pointcloud_with_refined_poses.py`: tái hợp nhất point map theo pose mới;
-- `scripts/eval_pcd_traj.py` và `eval/eval_waymo.py`: đánh giá quỹ đạo và point cloud.
+- `eval/eval_waymo.py`: đánh giá quỹ đạo và point cloud.
 
 Điểm cần phân biệt ngay từ đầu là hệ thống có ba tầng khác nhau:
 
@@ -1172,11 +1172,10 @@ Quy tắc này giải quyết một vấn đề quan trọng: hyperparameter có
 ### 22.3. Batch benchmark
 
 ```bash
-bash scripts/run_joint_visual_benchmark.sh \
-  waymo \
-  configs/joint-visual-multiscale-waymo-tuned.yaml \
-  exps/waymo-multiview/joint-visual-multiscale \
-  3461811179177118163
+MODELS=VGGT \
+WAYMO_SCENES=3461811179177118163 \
+WAYMO_OUTPUT_ROOT=exps/waymo-multiview/joint-visual-multiscale \
+bash run_waymo.sh
 ```
 
 Script tự bỏ qua scene đã có `eval_metrics.json`, giúp resume batch an toàn.

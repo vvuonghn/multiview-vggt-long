@@ -1,108 +1,47 @@
 # Camera-pose visualization
 
-Thư mục này có hai script:
-
-- `export_pose_tree.py`: tạo mesh PLY gồm trajectory dự đoán, trajectory GT và
-  camera frustum 3D.
-- `plot_pose_tree_2d.py`: tạo biểu đồ trajectory 2D, heatmap sai số vị trí và
-  hướng nhìn của các camera.
-
-Chạy các lệnh bên dưới từ thư mục gốc của repository.
-
-## Cài đặt
-
-Repository hiện có sẵn các dependency trong environment `vggt-long`:
+Run these commands from the repository root. The end-to-end runner creates
+both visualizations automatically:
 
 ```bash
-source /home/dal812658/work/env/vggt-long/bin/activate
+bash run_single.sh waymo 4058410353286511411 VGGT-Omega
 ```
 
-Hoặc cài vào Python environment đang sử dụng:
-
-```bash
-pip install numpy matplotlib plyfile
-```
-
-Dữ liệu pose được sắp xếp theo cấu trúc:
+Outputs are grouped as:
 
 ```text
-tools/campose/Pose/<dataset>/<scene>/<method>/camera_poses_all_views.txt
+tools/campose/Pose/<dataset>/<scene>/<method>/
+├── camera_poses_all_views.txt
+├── intrinsic_all_views.txt
+├── eval.json
+├── pose_vs_GT_mesh.ply
+└── trajectory_heatmap_2d.png
 ```
 
-`dataset` phải là `waymo` hoặc `nuscenes`.
-
-## Xuất mesh PLY 3D
-
-Xuất một pose file:
+To export one 3D mesh manually:
 
 ```bash
 python tools/campose/export_pose_tree.py \
-  --pose-path tools/campose/Pose/nuscenes/scene-0013/Ours-VGGT/camera_poses_all_views.txt \
+  --pose-path tools/campose/Pose/waymo/4058410353286511411/VGGT-Omega/camera_poses_all_views.txt \
+  --gt-dir data/waymo/4058410353286511411 \
+  --intrinsics-dir tools/campose/Pose/waymo/4058410353286511411/VGGT-Omega \
   --step 5
 ```
 
-Output:
+The predicted trajectory is black, the GT trajectory is green, and each
+camera has a fixed frustum color. Prediction is Sim3-aligned to GT only for
+evaluation and display.
 
-```text
-tools/campose/Pose/nuscenes/scene-0013/Ours-VGGT/pose_vs_GT_mesh.ply
-```
-
-Xuất hàng loạt cho NuScenes:
-
-```bash
-python tools/campose/export_pose_tree.py \
-  --dataset nuscenes \
-  --method-prefix Ours-VGGT \
-  --step 5
-```
-
-Các tham số chính:
-
-- `--step 5`: cứ 5 frame vẽ một bộ camera.
-- `--frustum-length 3.5`: chiều dài camera frustum.
-- `--camera-radius 0.15`: độ dày cạnh frustum.
-- `--trajectory-radius 0.10`: độ dày trajectory.
-- `--body-radius 0.18`: bán kính marker tại tâm camera rig.
-
-Trong mesh, trajectory dự đoán có màu đen và trajectory GT có màu xanh lá.
-Prediction được Sim3-align với GT bằng trajectory của camera trước chỉ để trực
-quan hóa.
-
-## Vẽ trajectory heatmap 2D
-
-Vẽ trajectory cơ bản:
+To render the 2D trajectory/error heatmap:
 
 ```bash
 python tools/campose/plot_pose_tree_2d.py \
-  --pose-path tools/campose/Pose/nuscenes/scene-0013/Ours-VGGT/camera_poses_all_views.txt \
-  --angle-deg 200
-```
-
-Vẽ thêm hướng nhìn của toàn bộ camera:
-
-```bash
-python tools/campose/plot_pose_tree_2d.py \
-  --pose-path tools/campose/Pose/nuscenes/scene-0013/Ours-VGGT/camera_poses_all_views.txt \
-  --angle-deg 200 \
+  --pose-path tools/campose/Pose/waymo/4058410353286511411/VGGT-Omega/camera_poses_all_views.txt \
+  --gt-dir data/waymo/4058410353286511411 \
   --show-cameras \
-  --camera-step 2 \
-  --camera-arrow-length 6 \
-  --dpi 220
+  --camera-step 2
 ```
 
-Output:
-
-```text
-tools/campose/Pose/nuscenes/scene-0013/Ours-VGGT/trajectory_heatmap_2d.png
-```
-
-Các tham số chính:
-
-- `--angle-deg`: góc xoay của hình; góc dương xoay ngược chiều kim đồng hồ.
-- `--show-cameras`: vẽ hướng nhìn `+Z` của mỗi camera.
-- `--camera-step`: khoảng cách frame giữa các bộ mũi tên.
-- `--camera-arrow-length`: chiều dài mũi tên.
-- `--dpi`: độ phân giải ảnh.
-
-Không truyền `--pose-path` thì script sẽ xử lý tất cả pose file bên dưới
-`tools/campose/Pose/`.
+Use `--help` on either command for mesh scale, sampling, view-angle, and
+output controls. Omitting `--pose-path` scans the whole pose tree using the
+default repository-relative Waymo and NuScenes data roots.

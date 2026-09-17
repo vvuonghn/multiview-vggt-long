@@ -1,14 +1,15 @@
 import json
 import os
 from os.path import join
+
+os.environ.setdefault("MPLCONFIGDIR", f"/tmp/matplotlib-{os.getuid()}")
+
 import cv2
-import ipdb
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 import open3d as o3d
 import argparse
 import glob
-from termcolor import colored
 from pykdtree.kdtree import KDTree as pyKDTree
 from matplotlib import pyplot as plt
 from matplotlib.collections import LineCollection

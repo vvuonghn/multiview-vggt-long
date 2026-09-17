@@ -665,9 +665,9 @@ Thứ tự đề nghị:
   không còn bỏ qua `body_center/body_rotation` rồi chỉ xuất pose đã warp bằng
   chunk Sim(3)
 
-Các weight được bật trong `configs/multiview-waymo.yaml`, vì vậy cả Waymo và
-nuScenes chạy qua `run_overlap.sh` đều sử dụng per-scene regularization. VGGT
-không được update weight; optimizer chỉ xử lý các biến hình học của scene.
+Các weight được bật trong config tương ứng của từng dataset; các entrypoint
+hiện tại là `run_single.sh`, `run_waymo.sh`, `run_nuscenes.sh` và `run_all.sh`.
+VGGT không được update weight; optimizer chỉ xử lý các biến hình học của scene.
 
 Phiên bản tiếp theo đã bổ sung Multi-Scale Relative Pose Consistency (MRPC):
 
