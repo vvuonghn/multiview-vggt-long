@@ -1,0 +1,46 @@
+{
+  "trajectory": {
+    "ATE_RMSE": 1.0827563518483112,
+    "RTE_RMSE": 0.3198840923490029,
+    "RRE_RMSE": 1.0976594599952456
+  },
+  "trajectory_by_camera": {
+    "FRONT": {
+      "ATE_RMSE": 1.0827563518483112,
+      "RTE_RMSE": 0.3198840923490029,
+      "RRE_RMSE": 1.0976594599952456
+    },
+    "FRONT_LEFT": {
+      "ATE_RMSE": 1.082610697317201,
+      "RTE_RMSE": 0.319348488649407,
+      "RRE_RMSE": 1.0977797039558497
+    },
+    "FRONT_RIGHT": {
+      "ATE_RMSE": 1.0825589446931223,
+      "RTE_RMSE": 0.31850556323869383,
+      "RRE_RMSE": 1.0970962390557042
+    },
+    "SIDE_LEFT": {
+      "ATE_RMSE": 1.082351050867989,
+      "RTE_RMSE": 0.43260398312019105,
+      "RRE_RMSE": 1.0913513444411644
+    },
+    "SIDE_RIGHT": {
+      "ATE_RMSE": 1.0849950235205306,
+      "RTE_RMSE": 0.29411749676536675,
+      "RRE_RMSE": 1.1054198278042338
+    }
+  },
+  "trajectory_mean": {
+    "ATE_RMSE": 1.083054413649431,
+    "RTE_RMSE": 0.3368919248245323,
+    "RRE_RMSE": 1.0978613150504395
+  },
+  "trajectory_evaluation": {
+    "prediction_frame_count": 198,
+    "ground_truth_frame_count": 40,
+    "gt_resampled": true,
+    "rpe_delta": 5,
+    "alignment": "independent Sim3 and global heading alignment per camera"
+  }
+}

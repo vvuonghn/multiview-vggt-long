@@ -1,0 +1,8 @@
+inherit_from: "configs/tuning/joint-visual-nuscenes-camera-frame-points.yaml"
+
+# Frozen Waymo-selected combination; this file contains no NuScenes retuning.
+Model:
+  # Re-fusion runs before cleanup, so raw chunk tensors need not be retained.
+  delete_temp_files: true
+  Pointcloud_Save:
+    pose_consistent_refusion: true

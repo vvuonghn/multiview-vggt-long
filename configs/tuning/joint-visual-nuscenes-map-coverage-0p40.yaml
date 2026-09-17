@@ -1,0 +1,9 @@
+inherit_from: "configs/joint-visual-multiscale-nuscenes-map.yaml"
+
+# MapAnything has substantially better accuracy than TALO but worse
+# completeness. Keep the top 60% rather than top 40% of model-confident points;
+# alignment thresholds are intentionally unchanged to isolate export coverage.
+Model:
+  delete_temp_files: true
+  Pointcloud_Save:
+    conf_threshold_coef: 0.40

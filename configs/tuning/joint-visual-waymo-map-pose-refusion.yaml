@@ -1,0 +1,10 @@
+inherit_from: "configs/tuning/joint-visual-waymo-pose-refusion.yaml"
+
+# Fair model-derived candidate: use the same point-confidence policy as the
+# shared baseline. Geometry is changed only by the optimized per-frame poses.
+Weights:
+  model: "Map"
+
+Model:
+  # MapAnything predicts metric geometry, so chunk alignment remains SE(3).
+  using_sim3: false

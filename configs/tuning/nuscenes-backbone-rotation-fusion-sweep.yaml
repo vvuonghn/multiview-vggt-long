@@ -1,0 +1,14 @@
+# NuScenes-only pose sweep after the completed Waymo gate.
+# The estimator reads predictions and images only; GT is used exclusively by
+# the evaluator after each fused trajectory has been produced.
+reference_model: VGGT
+auxiliary_models: [VGGT-Omega, Pi3, Map]
+weights: [0.05, 0.10, 0.20, 0.40, 0.80]
+sigmas: [0.01, 0.02, 0.04, 0.08, 1.00]
+camera_order:
+  [CAM_FRONT, CAM_FRONT_LEFT, CAM_BACK_LEFT, CAM_BACK, CAM_BACK_RIGHT, CAM_FRONT_RIGHT]
+reference_camera: CAM_FRONT
+source_root: exps/nuscenes-multiview
+data_root: /home/dal812658/work/data/nuscenes
+output_root: exps/nuscenes-multiview/improve-rre/backbone-rotation-fusion-sweep
+

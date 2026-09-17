@@ -1,0 +1,9 @@
+inherit_from: "configs/joint-visual-multiscale-waymo-tuned.yaml"
+
+# Waymo-first candidate: keep the selected trajectory optimizer unchanged and
+# only make dense geometry consistent with its refined per-timestamp poses.
+Model:
+  # Retain raw point maps for reproducibility and frozen-output ablations.
+  delete_temp_files: false
+  Pointcloud_Save:
+    pose_consistent_refusion: true

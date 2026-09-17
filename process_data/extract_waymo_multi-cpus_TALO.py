@@ -892,8 +892,9 @@ def _iter_scene_tasks(tfrecord_path, scene_name, process_keys):
     dataset = tf.data.TFRecordDataset(tfrecord_path, compression_type="")
     frame_idx = 0
     for raw_frame_idx, data in enumerate(dataset):
-        if raw_frame_idx % 5 != 0:
-            continue
+        # Keep every raw frame when exporting the full-resolution point cloud.
+        # if raw_frame_idx % 5 != 0:
+        #     continue
         frame_bytes = data.numpy()
         for output_key in process_keys:
             yield scene_name, frame_idx, raw_frame_idx, output_key, frame_bytes

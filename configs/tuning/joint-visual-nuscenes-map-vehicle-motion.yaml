@@ -1,0 +1,11 @@
+inherit_from: "configs/joint-visual-multiscale-nuscenes-map.yaml"
+
+# Independent MapAnything candidate. The front-camera/body frame is used only
+# to discourage lateral and vertical motion; forward and reverse remain free.
+Model:
+  delete_temp_files: true
+  rig_aware:
+    lambda_vehicle_motion: 0.10
+    sigma_vehicle_motion: 0.15
+    vehicle_motion_axis_weights: [1.0, 1.0]
+    vehicle_motion_min_speed_ratio: 0.10

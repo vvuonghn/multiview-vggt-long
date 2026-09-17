@@ -1,0 +1,8 @@
+inherit_from: "configs/joint-visual-multiscale-nuscenes-tuned.yaml"
+
+# Frozen Waymo-selected geometry method. No NuScenes retuning: point maps are
+# re-fused only with poses and scales produced by the existing optimizer.
+Model:
+  delete_temp_files: false
+  Pointcloud_Save:
+    pose_consistent_refusion: true

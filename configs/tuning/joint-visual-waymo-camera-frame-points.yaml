@@ -1,0 +1,10 @@
+inherit_from: "configs/joint-visual-multiscale-waymo-tuned.yaml"
+
+# Waymo development gate for center + right/down/forward camera keypoints.
+Model:
+  rig_aware:
+    lambda_camera_frame_points: 0.25
+    sigma_camera_frame_points: 0.10
+    camera_frame_axis_length: 1.0
+    camera_frame_point_weights: [1.0, 0.5, 0.5, 1.0]
+

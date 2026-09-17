@@ -209,6 +209,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", type=Path, default=None, help="Optional config with Model.camera_order/traj_camera")
     parser.add_argument("--eval_pcd", action="store_true")
     parser.add_argument("--eval_traj", action="store_true")
+    parser.add_argument(
+        "--eval_all_cameras",
+        action="store_true",
+        help=(
+            "Evaluate every camera in --camera_order and add trajectory_by_camera "
+            "and trajectory_mean to the metrics JSON. The primary trajectory entry "
+            "remains --traj_camera for backward compatibility."
+        ),
+    )
     parser.add_argument("--eval_traj_plot_path", default=None)
     parser.add_argument("--eval_traj_ply_path", default=None)
     parser.add_argument("--eval_traj_3d_plot_path", default=None)
@@ -281,6 +290,41 @@ def main() -> None:
     )
 
     metrics = {"trajectory": traj_metrics}
+
+    if args.eval_traj and args.eval_all_cameras:
+        trajectory_by_camera = {}
+        for camera in camera_order:
+            if camera == traj_camera:
+                camera_metrics = traj_metrics
+            else:
+                camera_gt = load_gt_poses(gt_dir, camera)
+                camera_pred = select_trajectory_camera_poses(
+                    pred_dir=pred_dir,
+                    poses_name=args.poses_name,
+                    camera_order=camera_order,
+                    traj_camera=camera,
+                )
+                _, _, _, _, camera_metrics = align_pred_cam2world_to_gt(
+                    camera_gt,
+                    camera_pred,
+                    visualize=False,
+                    save_plot_path=None,
+                    save_ply_path=None,
+                    save_3d_plot_path=None,
+                    camera_scale=args.traj_camera_scale,
+                    camera_stride=args.traj_camera_stride,
+                )
+            trajectory_by_camera[camera] = camera_metrics
+
+        metric_names = ("ATE_RMSE", "RTE_RMSE", "RRE_RMSE")
+        metrics["trajectory_by_camera"] = trajectory_by_camera
+        metrics["trajectory_mean"] = {
+            name: float(np.mean([
+                camera_metrics[name]
+                for camera_metrics in trajectory_by_camera.values()
+            ]))
+            for name in metric_names
+        }
 
     if args.eval_pcd:
         gt_pcd = load_gt_point_cloud(gt_dir, gt_cameras)

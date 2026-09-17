@@ -1,0 +1,10 @@
+inherit_from: "configs/tuning/joint-visual-nuscenes-vggt-omega-camera-frame-0p50.yaml"
+
+# Reduce the number of independently scaled chunk seams from six chunks to
+# four while retaining 50% temporal overlap. This changes only Omega context;
+# no cross-model prediction is used.
+Model:
+  chunk_timesteps: 18
+  overlap_timesteps: 9
+  chunk_alignment_timesteps: 9
+  delete_temp_files: true

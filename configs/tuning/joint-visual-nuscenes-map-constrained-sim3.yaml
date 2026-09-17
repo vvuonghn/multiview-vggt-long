@@ -1,0 +1,10 @@
+inherit_from: "configs/joint-visual-multiscale-nuscenes-map.yaml"
+
+# Preserve MapAnything's metric-scale prior while allowing small, useful scale
+# corrections. Each overlap may change scale by at most exp(+-0.02), preventing
+# catastrophic multiplicative drift across a scene.
+Model:
+  using_sim3: true
+  sim3_max_log_scale_step: 0.02
+  sim3_scale_log_retention: 1.0
+  delete_temp_files: true

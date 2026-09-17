@@ -1,0 +1,5 @@
+inherit_from: "configs/joint-visual-multiscale-nuscenes-pi3.yaml"
+
+Model:
+  Pointcloud_Save:
+    pose_consistent_refusion: true

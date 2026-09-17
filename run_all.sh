@@ -9,18 +9,25 @@ cd "${repo_root}"
 
 export PYTHON_BIN="${PYTHON_BIN:-/home/dal812658/work/env/vggt-long/bin/python}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+export KEEP_METRICS_ONLY="${KEEP_METRICS_ONLY:-1}"
+
+if [[ "${KEEP_METRICS_ONLY}" != "0" && "${KEEP_METRICS_ONLY}" != "1" ]]; then
+    echo "KEEP_METRICS_ONLY must be 0 or 1" >&2
+    exit 1
+fi
 
 if [[ ! -x "${PYTHON_BIN}" ]]; then
     echo "Python environment is not executable: ${PYTHON_BIN}" >&2
     exit 1
 fi
 
-waymo_output="${WAYMO_OUTPUT_ROOT:-exps/waymo-multiview}"
-nuscenes_output="${NUSCENES_OUTPUT_ROOT:-exps/nuscenes-multiview}"
+waymo_output="${WAYMO_OUTPUT_ROOT:-exps/waymo-multiview/reproduce-b727909}"
+nuscenes_output="${NUSCENES_OUTPUT_ROOT:-exps/nuscenes-multiview/reproduce-b727909}"
 waymo_data_root="${WAYMO_DATA_ROOT:-data/waymo}"
 nuscenes_data_root="${NUSCENES_DATA_ROOT:-/home/dal812658/work/data/nuscenes}"
-read -r -a waymo_models <<< "${MODELS:-VGGT VGGT-Omega Pi3 Map}"
-read -r -a nuscenes_models <<< "${NUSCENES_MODELS:-}"
+default_models="VGGT VGGT-Omega Pi3 Map"
+read -r -a waymo_models <<< "${MODELS:-${default_models}}"
+read -r -a nuscenes_models <<< "${NUSCENES_MODELS:-${MODELS:-${default_models}}}"
 
 config_for() {
     local dataset="$1"
@@ -115,23 +122,22 @@ for model in "${waymo_models[@]}"; do
     config_for waymo "${model}" >/dev/null
     check_model_requirements "${model}"
 done
-if (( ${#nuscenes_models[@]} > 0 )); then
-    if (( ${#nuscenes_models[@]} > 2 )) || [[ " ${nuscenes_models[*]} " != *" VGGT "* ]]; then
-        echo "NUSCENES_MODELS must contain the frozen VGGT baseline and at most one Waymo winner." >&2
-        exit 1
-    fi
-    for model in "${nuscenes_models[@]}"; do
-        config_for nuscenes "${model}" >/dev/null
-        check_model_requirements "${model}"
-    done
+if (( ${#nuscenes_models[@]} == 0 )); then
+    echo "NUSCENES_MODELS is empty" >&2
+    exit 1
 fi
+for model in "${nuscenes_models[@]}"; do
+    config_for nuscenes "${model}" >/dev/null
+    check_model_requirements "${model}"
+done
 
 echo "Python: ${PYTHON_BIN}"
 echo "CUDA device(s): ${CUDA_VISIBLE_DEVICES}"
+echo "Keep metrics only: ${KEEP_METRICS_ONLY}"
 echo "Waymo output: ${waymo_output}"
 echo "NuScenes output: ${nuscenes_output}"
 echo "Waymo models: ${waymo_models[*]}"
-echo "NuScenes models: ${nuscenes_models[*]:-(waiting for Waymo winner)}"
+echo "NuScenes models: ${nuscenes_models[*]}"
 echo "Waymo sequences: ${#waymo_scenes[@]}"
 echo "NuScenes scenes: ${#nuscenes_scenes[@]}"
 
@@ -149,21 +155,18 @@ for model in "${waymo_models[@]}"; do
     "${PYTHON_BIN}" scripts/summarize_eval_metrics.py "${model_output}"
 done
 
-if (( ${#nuscenes_models[@]} == 0 )); then
-    echo "========== NuScenes gate pending =========="
-    echo "Select one Waymo winner, then rerun with NUSCENES_MODELS='VGGT <WINNER>'."
-else
-    for model in "${nuscenes_models[@]}"; do
-        model_output="${nuscenes_output}/${model}"
-        model_config="$(config_for nuscenes "${model}")"
-        echo "========== NuScenes / ${model} =========="
-        bash scripts/run_joint_visual_benchmark.sh nuscenes "${model_config}" "${model_output}" "${nuscenes_scenes[@]}"
-        "${PYTHON_BIN}" scripts/summarize_eval_metrics.py "${model_output}"
-    done
-fi
+for model in "${nuscenes_models[@]}"; do
+    model_output="${nuscenes_output}/${model}"
+    model_config="$(config_for nuscenes "${model}")"
+    echo "========== NuScenes / ${model} =========="
+    bash scripts/run_joint_visual_benchmark.sh nuscenes "${model_config}" "${model_output}" "${nuscenes_scenes[@]}"
+    "${PYTHON_BIN}" scripts/summarize_eval_metrics.py "${model_output}"
+done
 
 echo "========== Reproduction completed =========="
+echo "Pre-rig-aware metrics: ${waymo_output}/<MODEL>/<ID>/sim3_eval_metrics.json"
 echo "Waymo metrics: ${waymo_output}/<MODEL>/<ID>/eval_metrics.json"
+echo "Pre-rig-aware metrics: ${nuscenes_output}/<MODEL>/<ID>/sim3_eval_metrics.json"
 echo "NuScenes metrics: ${nuscenes_output}/<MODEL>/<ID>/eval_metrics.json"
 
 if [[ -n "${SLURM_JOB_ID:-}" ]]; then

@@ -1,0 +1,13 @@
+# Selected only on scene-0003 and scene-0012, then frozen for all seven scenes.
+# Pi3 and Map were rejected because they worsened tuning or seven-scene RRE.
+reference_model: VGGT
+auxiliary_models: [VGGT-Omega]
+weights: [1.6]
+sigmas: [1.0]
+camera_order:
+  [CAM_FRONT, CAM_FRONT_LEFT, CAM_BACK_LEFT, CAM_BACK, CAM_BACK_RIGHT, CAM_FRONT_RIGHT]
+reference_camera: CAM_FRONT
+source_root: exps/nuscenes-multiview
+data_root: /home/dal812658/work/data/nuscenes
+output_root: exps/nuscenes-multiview/improve-rre/backbone-rotation-fusion-best
+

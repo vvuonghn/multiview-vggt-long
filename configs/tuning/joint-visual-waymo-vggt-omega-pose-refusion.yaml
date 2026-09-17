@@ -1,0 +1,4 @@
+inherit_from: "configs/tuning/joint-visual-waymo-pose-refusion.yaml"
+
+Weights:
+  model: "VGGT-Omega"

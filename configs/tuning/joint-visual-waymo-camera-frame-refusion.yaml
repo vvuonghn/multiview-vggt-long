@@ -1,0 +1,9 @@
+inherit_from: "configs/tuning/joint-visual-waymo-camera-frame-points-lambda-0p10.yaml"
+
+# Combination of two independently successful Waymo changes:
+# camera-frame pose keypoints and pose-consistent dense re-fusion.
+Model:
+  # Re-fusion runs before cleanup, so raw chunk tensors need not be retained.
+  delete_temp_files: true
+  Pointcloud_Save:
+    pose_consistent_refusion: true
