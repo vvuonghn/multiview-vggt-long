@@ -22,8 +22,10 @@ RECON_METRICS = ["Acc.", "Com.", "Cha."]
 POSE_METRIC_KEYS = ["ATE_RMSE", "RTE_RMSE", "RRE_RMSE"]
 RECON_METRIC_KEYS = ["acc", "comp", "chamfer"]
 EXP_BASE_ROOT = Path(__file__).resolve().parent / "exps/waymo-multiview"
+EXPS_ROOT = Path(__file__).resolve().parent / "exps"
 DEFAULT_EXP_NAME = "improve-rre/joint-visual-multiscale"
 LEGACY_METHOD_DIRS = ("sim3", "sim3+rig_aware")
+MODEL_ORDER = ("VGGT", "VGGT-Omega", "Pi3", "Map")
 # Kept as an alias for callers that import the original public constant.
 METHOD_DIRS = LEGACY_METHOD_DIRS
 PLOT_FILENAME = "trajectory_vs_pcd_after_icp.png"
@@ -124,6 +126,86 @@ def build_method_reports(exp_root, method_paths=None):
         )
 
     return pose_reports, recon_reports
+
+
+def discover_model_dirs(exp_root):
+    """Discover ``<model>/<sample>/eval_metrics.json`` benchmark outputs."""
+    model_dirs = {}
+    for model_dir in sorted(path for path in exp_root.iterdir() if path.is_dir()):
+        if any(model_dir.glob("*/eval_metrics.json")):
+            model_dirs[model_dir.name] = model_dir
+
+    ordered_names = [name for name in MODEL_ORDER if name in model_dirs]
+    ordered_names.extend(sorted(set(model_dirs).difference(ordered_names)))
+    return OrderedDict((name, model_dirs[name]) for name in ordered_names)
+
+
+def load_model_reports(exp_root):
+    """Load every model and sample from a multi-model experiment directory."""
+    model_dirs = discover_model_dirs(exp_root)
+    if not model_dirs:
+        raise ValueError(
+            f"No <model>/<sample>/eval_metrics.json files found in: {exp_root}"
+        )
+
+    sample_names = sorted({
+        metrics_path.parent.name
+        for model_dir in model_dirs.values()
+        for metrics_path in model_dir.glob("*/eval_metrics.json")
+    })
+    pose_reports = OrderedDict()
+    recon_reports = OrderedDict()
+
+    for model_name, model_dir in model_dirs.items():
+        pose_scores = {}
+        recon_scores = {}
+        for sample_name in sample_names:
+            metrics_path = model_dir / sample_name / "eval_metrics.json"
+            if not metrics_path.is_file():
+                pose_scores[sample_name] = None
+                recon_scores[sample_name] = None
+                continue
+
+            trajectory, reconstruction = load_plot_values(metrics_path)
+            pose_scores[sample_name] = tuple(trajectory)
+            recon_scores[sample_name] = tuple(reconstruction)
+
+        pose_reports[model_name] = pose_scores
+        recon_reports[model_name] = recon_scores
+
+    return sample_names, pose_reports, recon_reports
+
+
+def print_four_table_experiment(waymo_root, nuscenes_root):
+    """Print pose and reconstruction tables for both benchmark datasets."""
+    global SEQUENCES
+
+    datasets = (
+        ("WAYMO", waymo_root),
+        ("NUSCENES", nuscenes_root),
+    )
+    table_number = 1
+    for dataset_name, exp_root in datasets:
+        sample_names, pose_report, recon_report = load_model_reports(exp_root)
+        SEQUENCES = sample_names
+        col_widths = get_shared_col_widths(pose_report, recon_report)
+
+        print(f"\nDataset: {dataset_name.lower()}")
+        print(f"Experiment root: {exp_root}")
+        print_table(
+            title=f"TABLE {table_number}: {dataset_name} — 3D Pose",
+            report=pose_report,
+            metrics=POSE_METRICS,
+            col_widths=col_widths,
+        )
+        table_number += 1
+        print_table(
+            title=f"TABLE {table_number}: {dataset_name} — 3D Reconstruction",
+            report=recon_report,
+            metrics=RECON_METRICS,
+            col_widths=col_widths,
+        )
+        table_number += 1
 
 
 BASE_POSE_REPORT = OrderedDict([
@@ -599,9 +681,9 @@ def parse_args():
         "--exp",
         default=DEFAULT_EXP_NAME,
         help=(
-            "Experiment path (for example "
-            "exps/waymo-multiview/improve-rre/joint-visual-multiscale/) "
-            "or a directory name under exps/waymo-multiview/."
+            "Experiment name present under both dataset roots (for example "
+            "reproduce-b727909), an experiment path, or a directory name "
+            "under exps/waymo-multiview/."
         ),
     )
     parser.add_argument(
@@ -627,10 +709,27 @@ def main():
     global SEQUENCES
 
     args = parse_args()
+    exp_arg = Path(args.exp).expanduser()
+
+    # Multi-model benchmark layout:
+    #   exps/{waymo,nuscenes}-multiview/<experiment>/<model>/<sample>/eval_metrics.json
+    # A short experiment name prints both datasets together as four tables.
+    if not args.exp_root and not exp_arg.is_absolute() and not exp_arg.is_dir():
+        waymo_root = (EXPS_ROOT / "waymo-multiview" / exp_arg).resolve()
+        nuscenes_root = (EXPS_ROOT / "nuscenes-multiview" / exp_arg).resolve()
+        if waymo_root.is_dir() and discover_model_dirs(waymo_root):
+            if not nuscenes_root.is_dir() or not discover_model_dirs(nuscenes_root):
+                raise SystemExit(
+                    "A multi-model Waymo experiment was found, but its NuScenes "
+                    f"counterpart is missing or incomplete: {nuscenes_root}"
+                )
+            print(f"Experiment: {exp_arg}")
+            print_four_table_experiment(waymo_root, nuscenes_root)
+            return
+
     if args.exp_root:
         exp_root = args.exp_root.expanduser().resolve()
     else:
-        exp_arg = Path(args.exp).expanduser()
         if exp_arg.is_absolute() or exp_arg.is_dir():
             exp_root = exp_arg.resolve()
         else:

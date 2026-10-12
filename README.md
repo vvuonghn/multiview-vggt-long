@@ -130,8 +130,8 @@ artifacts:
 4. save trajectory plots and PLY meshes;
 5. copy the all-camera pose result into `tools/campose/Pose`.
 
-Waymo must be run first. Do not use NuScenes for method selection or tuning;
-run the frozen Waymo winner on NuScenes only after the Waymo gate has passed.
+Each dataset/model pair uses its own final configuration. The dataset runners
+do not select a model or reuse metrics from the other dataset.
 
 ### Waymo example
 
@@ -143,7 +143,7 @@ bash run_single.sh waymo 3461811179177118163 VGGT
 
 ### NuScenes example
 
-After the Waymo winner is frozen:
+Run NuScenes with its own dataset-specific configuration:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 \
@@ -199,8 +199,9 @@ The four execution entrypoints have distinct responsibilities:
 
 - `run_single.sh`: one dataset, scene, and model.
 - `run_waymo.sh`: all requested Waymo scenes and models.
-- `run_nuscenes.sh`: all requested NuScenes scenes for the frozen model(s).
-- `run_all.sh`: Waymo, winner selection, then the NuScenes gate.
+- `run_nuscenes.sh`: all requested NuScenes scenes and models.
+- `run_all.sh`: all requested models on Waymo, followed by the same models on
+  NuScenes.
 
 Run one complete dataset independently with environment filters:
 
@@ -214,11 +215,11 @@ NUSCENES_SCENES="scene-0003 scene-0012" \
 bash run_nuscenes.sh
 ```
 
-## Full Waymo-to-NuScenes benchmark
+## Full two-dataset benchmark
 
-The full runner enforces the repository experiment protocol: all requested
-Waymo candidates are evaluated first, the 10% regression gate selects exactly
-one winner, and only that frozen winner runs on NuScenes.
+The full runner completes Waymo first and then runs every requested model on
+NuScenes. Results are independent: each model uses the final configuration for
+the current dataset, and no winner or baseline result is required.
 
 ```bash
 PYTHON_BIN=python \
@@ -226,8 +227,6 @@ CUDA_VISIBLE_DEVICES=0 \
 MODELS="VGGT VGGT-Omega Pi3 Map" \
 WAYMO_DATA_ROOT=data/waymo \
 NUSCENES_DATA_ROOT=data/nuscenes \
-WAYMO_BASELINE_ROOT=exps/waymo-multiview/baseline \
-NUSCENES_BASELINE_ROOT=exps/nuscenes-multiview/baseline \
 bash run_all.sh
 ```
 
@@ -241,9 +240,8 @@ NUSCENES_OUTPUT_ROOT=/results/nuscenes
 POSE_OUTPUT_ROOT=/results/camera-poses
 ```
 
-Each baseline root must contain
-`<MODEL>/<SCENE>/eval_metrics.json`. The runner retains reconstruction,
-evaluation, and visualization artifacts. It does not delete incomplete runs.
+The runner retains reconstruction, evaluation, and visualization artifacts.
+It does not delete incomplete runs.
 
 ## Standalone evaluation
 
