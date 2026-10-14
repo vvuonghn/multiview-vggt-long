@@ -4,7 +4,13 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${repo_root}"
 
-python_bin="${PYTHON_BIN:-/home/dal812658/work/env/vggt-long/bin/python}"
+if ! command -v conda >/dev/null 2>&1; then
+    echo "Conda is not available on PATH." >&2
+    exit 1
+fi
+eval "$(conda shell.bash hook)"
+conda activate vggt-long
+python_bin="${PYTHON_BIN:-python}"
 data_root="${WAYMO_DATA_ROOT:-${repo_root}/data/waymo}"
 source_output_root="${WAYMO_OUTPUT_ROOT:-${repo_root}/exps/waymo-multiview/improve/full-joint-adaptive}"
 pose_output_root="${POSE_OUTPUT_ROOT:-${repo_root}/tools/campose/Pose-improve}"
