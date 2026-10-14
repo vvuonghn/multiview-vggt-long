@@ -91,6 +91,8 @@ class RigAwareJointModel(torch.nn.Module):
             "pose_graph_time_b",
             "visual_rotation_time_a",
             "visual_rotation_time_b",
+            "visual_translation_time_a",
+            "visual_translation_time_b",
         ):
             value = getattr(data, name, [])
             self.register_buffer(name, torch.as_tensor(value, dtype=torch.long, device=device))
@@ -114,6 +116,8 @@ class RigAwareJointModel(torch.nn.Module):
             "pose_graph_weight",
             "visual_rotation",
             "visual_rotation_weight",
+            "visual_translation_direction",
+            "visual_translation_weight",
         ):
             value = getattr(data, name, [])
             self.register_buffer(name, torch.as_tensor(value, dtype=dtype, device=device))
@@ -540,6 +544,34 @@ class RigAwareJointModel(torch.nn.Module):
             ),
         }
 
+    def visual_translation_loss(self):
+        """Scale-free visual translation-direction factors on body centers."""
+        zero = torch.zeros((), dtype=self.dtype, device=self.device)
+        if self.visual_translation_time_a.numel() == 0:
+            return {"visual_translation": zero, "visual_translation_rmse": zero}
+        body_rotation, body_center, _, _ = self.rig()
+        ra = body_rotation[self.visual_translation_time_a]
+        delta = body_center[self.visual_translation_time_b] - body_center[self.visual_translation_time_a]
+        predicted = torch.nn.functional.normalize(torch.einsum("nij,nj->ni", ra.transpose(-1, -2), delta), dim=-1)
+        direction = torch.nn.functional.normalize(self.visual_translation_direction, dim=-1)
+        # Cross-product residual is invariant to unknown monocular scale.
+        direction_residual = torch.linalg.cross(predicted, direction, dim=-1)
+        # Essential geometry does not observe metric distance. Preserve the
+        # VGGT step length while allowing its direction to be corrected; this
+        # prevents the visual factor from stretching/shrinking the trajectory
+        # and causing ATE drift.
+        prior_delta = self.body_center_prior[self.visual_translation_time_b] - self.body_center_prior[self.visual_translation_time_a]
+        prior_length = torch.linalg.norm(prior_delta, dim=-1)
+        current_length = torch.linalg.norm(delta, dim=-1)
+        step_scale = torch.median(prior_length[prior_length > 1e-5]).clamp_min(1e-3) if torch.any(prior_length > 1e-5) else torch.as_tensor(1.0, dtype=self.dtype, device=self.device)
+        length_residual = (current_length - prior_length) / step_scale
+        squared = torch.sum(direction_residual ** 2, dim=-1) + 0.25 * length_residual ** 2
+        weight = self.visual_translation_weight / self.visual_translation_weight.mean().clamp_min(1e-12)
+        return {
+            "visual_translation": self.robust_mean(squared, float(self.cfg["sigma_pose_graph_translation"]), weight),
+            "visual_translation_rmse": torch.sqrt((squared * weight).sum() / weight.sum().clamp_min(1e-12)),
+        }
+
     def prior_loss(self):
         kappa = self.intrinsics()
         k_prior_sq = torch.sum((kappa - self.intrinsic_prior) ** 2, dim=-1)
@@ -589,6 +621,7 @@ class RigAwareJointModel(torch.nn.Module):
         losses.update(self.pose_graph_loss())
         losses.update(self.relative_pose_prior_loss())
         losses.update(self.visual_rotation_loss())
+        losses.update(self.visual_translation_loss())
         losses.update(self.prior_loss())
         total = (
             float(self.cfg["lambda_rig_position"]) * losses["rig_position"]
@@ -625,6 +658,7 @@ class RigAwareJointModel(torch.nn.Module):
             + float(self.cfg["lambda_intrinsic_prior"]) * losses["intrinsic_prior"]
             + float(self.cfg["lambda_extrinsic_prior"]) * losses["extrinsic_prior"]
             + float(self.cfg["lambda_visual_rotation"]) * losses["visual_rotation"]
+            + float(self.cfg["lambda_visual_rotation"]) * losses["visual_translation"]
         )
         losses["total"] = total
         return losses

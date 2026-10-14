@@ -317,6 +317,7 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
         "num_loop_constraints": int(len(data.loop_chunk_a)),
         "num_pose_graph_constraints": int(len(data.pose_graph_time_a)),
         "num_visual_rotation_constraints": int(len(data.visual_rotation_time_a)),
+        "num_visual_translation_constraints": int(len(data.visual_translation_time_a)),
         "visual_rotation": data.visual_rotation_diagnostics,
         "camera_order": data.camera_order,
         "reference_camera": data.reference_camera,

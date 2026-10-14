@@ -236,22 +236,8 @@ def main():
 
     runner._overlap_local_indices = overlap
     result = optimize_rig_aware_from_runner(runner, absolute_to_sequential(absolute))
-    # Add scale-free visual translation directions after the rotation-aware
-    # optimizer.  This uses the same frozen images and no evaluation data.
-    refined_centers, translation_diagnostics = refine_centers_with_visual_directions(
-        result,
-        Path(runner.img_dir),
-        Path(runner.img_dir).parent / "intrinsic",
-        camera_order,
-        np.asarray(result["export"]["extrinsic_rotation"]),
-        config.get("visual_rotation", {}).get("deltas", [1]),
-    )
-    result["export"]["body_center"] = refined_centers
     poses = materialize_outputs(args.output, result, metadata, camera_order)
     refusion(args.source, args.output, result, poses, frame_indices, config)
-    (args.output / "translation_refinement.json").write_text(
-        json.dumps(translation_diagnostics, indent=2), encoding="utf-8"
-    )
 
 
 if __name__ == "__main__":

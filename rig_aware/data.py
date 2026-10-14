@@ -57,6 +57,10 @@ class RigAwareData:
     visual_rotation: np.ndarray
     visual_rotation_weight: np.ndarray
     visual_rotation_diagnostics: dict
+    visual_translation_time_a: np.ndarray
+    visual_translation_time_b: np.ndarray
+    visual_translation_direction: np.ndarray
+    visual_translation_weight: np.ndarray
 
 
 def _rotation_average(rotations):
@@ -470,7 +474,10 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
     if visual_cfg.get("enable", False):
         from pathlib import Path
 
-        from rig_aware.visual_rotation import extract_visual_rotation_edges
+        from rig_aware.visual_rotation import (
+            extract_visual_rotation_edges,
+            extract_visual_translation_directions,
+        )
 
         image_root = Path(visual_cfg.get("image_root") or runner.img_dir)
         intrinsic_root = Path(
@@ -486,6 +493,13 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
             # itself; do not expose a dataset-specific inlier-count knob.
             min_inliers=None,
         )
+        visual_translation = extract_visual_translation_directions(
+            image_root=image_root,
+            intrinsic_root=intrinsic_root,
+            camera_order=camera_order,
+            rig=np.stack(extr_r),
+            deltas=visual_cfg.get("deltas", [1]),
+        )
     else:
         visual_rotation = (
             np.empty(0, dtype=np.int64),
@@ -493,6 +507,10 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
             np.empty((0, 3, 3), dtype=np.float64),
             np.empty(0, dtype=np.float64),
             {},
+        )
+        visual_translation = (
+            np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64),
+            np.empty((0, 3), dtype=np.float64), np.empty(0, dtype=np.float64)
         )
 
     relative_rig = _build_relative_rig_edges(observations, ref_idx)
@@ -611,4 +629,8 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
         visual_rotation=visual_rotation[2],
         visual_rotation_weight=visual_rotation[3],
         visual_rotation_diagnostics=visual_rotation[4],
+        visual_translation_time_a=visual_translation[0],
+        visual_translation_time_b=visual_translation[1],
+        visual_translation_direction=visual_translation[2],
+        visual_translation_weight=visual_translation[3],
     )
