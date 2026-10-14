@@ -35,6 +35,7 @@ from loop_utils.visual_util import segment_sky, download_file_from_url
 from loop_utils.sim3loop import Sim3LoopOptimizer
 from loop_utils.sim3utils import *
 from rig_aware.optimizer import optimize_rig_aware_from_runner
+from rig_aware.refusion import transform_frame_points
 from datetime import datetime
 
 from PIL import Image
@@ -1688,7 +1689,10 @@ class VGGT_Long:
             )
         else:
             all_poses, all_intrinsics, traj_camera = self.build_aligned_camera_poses()
-        self.save_aligned_pointclouds()
+        if rig_aware_result is not None:
+            self.save_pose_consistent_pointclouds(rig_aware_result, all_poses)
+        else:
+            self.save_aligned_pointclouds()
         self.save_camera_poses(all_poses, all_intrinsics, traj_camera)
         
         print('Done.')
@@ -1869,6 +1873,35 @@ class VGGT_Long:
                 allow_pickle=True,
             ).item()
             self.save_chunk_pointcloud(chunk_data, chunk_idx, self.pcd_dir)
+
+    def save_pose_consistent_pointclouds(self, rig_aware_result, all_poses):
+        """Re-fuse every raw point map with its optimized camera pose and scale."""
+        chunk_scales = np.asarray(rig_aware_result["export"]["chunk_scale"])
+        for chunk_idx in range(len(self.chunk_indices)):
+            chunk_data = np.load(
+                os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx}.npy"),
+                allow_pickle=True,
+            ).item()
+            points = np.asarray(chunk_data["world_points"]).copy()
+            old_poses = np.asarray(chunk_data["extrinsic"])
+            frame_indices = self._chunk_image_indices(chunk_idx)
+            if len(points) != len(frame_indices) or len(old_poses) != len(frame_indices):
+                raise ValueError(
+                    f"chunk {chunk_idx}: pose-consistent re-fusion expected "
+                    f"{len(frame_indices)} frames, got points={len(points)} "
+                    f"poses={len(old_poses)}"
+                )
+            scale = float(chunk_scales[chunk_idx])
+            for local_idx, global_idx in enumerate(frame_indices):
+                points[local_idx] = transform_frame_points(
+                    points[local_idx],
+                    old_poses[local_idx],
+                    all_poses[global_idx],
+                    scale,
+                )
+            chunk_data["world_points"] = points
+            self.save_chunk_pointcloud(chunk_data, chunk_idx, self.pcd_dir)
+        print("[RigAware] saved pose-consistent scaled point-cloud re-fusion")
 
     def save_camera_poses(self, all_poses, all_intrinsics, traj_camera, output_dir=None):
         '''

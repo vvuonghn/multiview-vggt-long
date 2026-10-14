@@ -17,6 +17,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from loop_utils.sim3utils import merge_ply_files, save_confident_pointcloud_batch
+from rig_aware.refusion import transform_frame_points
 
 
 def load_config(path: Path) -> dict:
@@ -59,11 +60,6 @@ def load_chunk_times(manifest: Path) -> dict[int, list[int]]:
     return output
 
 
-def transform_frame_points(points: np.ndarray, old_pose: np.ndarray, new_pose: np.ndarray) -> np.ndarray:
-    correction = new_pose @ np.linalg.inv(old_pose)
-    return np.einsum("ij,hwj->hwi", correction[:3, :3], points) + correction[:3, 3]
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", required=True, type=Path, help="original reconstruction directory")
@@ -80,6 +76,19 @@ def main() -> None:
     point_cfg = config["Model"]["Pointcloud_Save"]
     use_filter = point_cfg.get("use_conf_filter", point_cfg.get("use_confidence_filtering", True))
     sample_ratio = float(point_cfg["sample_ratio"])
+
+    alignment_paths = (
+        args.refined / "rig_aware" / "optimized_alignment.npz",
+        args.source / "rig_aware" / "optimized_alignment.npz",
+    )
+    alignment_path = next((path for path in alignment_paths if path.is_file()), None)
+    if alignment_path is None:
+        raise FileNotFoundError(
+            "pose-consistent re-fusion requires rig_aware/optimized_alignment.npz "
+            "to recover each chunk's similarity scale"
+        )
+    with np.load(alignment_path) as alignment:
+        chunk_scales = np.asarray(alignment["chunk_scale"], dtype=np.float64)
 
     pcd_dir = args.output / "pcd"
     pcd_dir.mkdir(parents=True, exist_ok=True)
@@ -106,7 +115,10 @@ def main() -> None:
                 local = local_time * len(cameras) + camera
                 global_index = global_time * len(cameras) + camera
                 points[local] = transform_frame_points(
-                    points[local], old_poses[local], refined_poses[global_index]
+                    points[local],
+                    old_poses[local],
+                    refined_poses[global_index],
+                    scale=float(chunk_scales[chunk]),
                 )
 
         conf = np.asarray(data["world_points_conf"])
@@ -126,7 +138,12 @@ def main() -> None:
             threshold, sample_ratio=sample_ratio,
         )
         diagnostics["chunks"].append(
-            {"chunk": chunk, "frames": len(points), "confidence_threshold": threshold}
+            {
+                "chunk": chunk,
+                "frames": len(points),
+                "scale": float(chunk_scales[chunk]),
+                "confidence_threshold": threshold,
+            }
         )
 
     merge_ply_files(str(pcd_dir), str(pcd_dir / "combined_pcd.ply"))

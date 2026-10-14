@@ -482,7 +482,9 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
             camera_order=camera_order,
             rig=np.stack(extr_r),
             deltas=visual_cfg.get("deltas", [1]),
-            min_inliers=int(visual_cfg.get("min_inliers", 10)),
+            # The visual estimator derives support from the match population
+            # itself; do not expose a dataset-specific inlier-count knob.
+            min_inliers=None,
         )
     else:
         visual_rotation = (
