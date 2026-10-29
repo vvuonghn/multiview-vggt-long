@@ -319,6 +319,7 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
         "num_visual_rotation_constraints": int(len(data.visual_rotation_time_a)),
         "num_visual_translation_constraints": int(len(data.visual_translation_time_a)),
         "visual_rotation": data.visual_rotation_diagnostics,
+        "visual_translation": data.visual_translation_diagnostics,
         "camera_order": data.camera_order,
         "reference_camera": data.reference_camera,
         "body_initialization": {
@@ -334,6 +335,13 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
             "lambda_scale_smoothness": float(cfg["lambda_scale_smoothness"]),
             "lambda_relative_pose_local": float(cfg["lambda_relative_pose_local"]),
             "lambda_relative_pose_multiscale": float(cfg["lambda_relative_pose_multiscale"]),
+            "lambda_visual_rotation": float(cfg["lambda_visual_rotation"]),
+            "lambda_visual_translation": float(
+                cfg.get("lambda_visual_translation", 0.0)
+            ),
+            "visual_translation_updates_rotation": bool(
+                cfg.get("visual_translation_updates_rotation", False)
+            ),
             "lambda_pose_graph": float(cfg["lambda_pose_graph"]),
             "lambda_pose_graph_translation": float(
                 cfg.get("lambda_pose_graph_translation", cfg["lambda_pose_graph"])

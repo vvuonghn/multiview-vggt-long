@@ -79,8 +79,22 @@ DEFAULT_RIG_AWARE_CONFIG = {
     "sigma_extrinsic_translation": 0.25,
     "sigma_extrinsic_rotation": 0.035,
     "lambda_visual_rotation": 0.0,
+    # Essential-matrix translation directions are substantially less reliable
+    # than visual rotations. Keep them opt-in and tune them independently.
+    "lambda_visual_translation": 0.0,
+    # RRE is selected by the dedicated SO(3) factors. Translation directions
+    # may move centers but must not pull body rotations during the joint phase.
+    "visual_translation_updates_rotation": False,
     "sigma_visual_rotation": 0.02,
     "visual_rotation": {"enable": False, "deltas": [1], "min_inliers": 10},
+    # Translation recovered from an essential matrix is fragile at long
+    # baselines and during low-parallax turns. Keep its temporal support short
+    # and calibrate match support against the frozen VGGT trajectory.
+    "visual_translation": {
+        "deltas": [1, 2],
+        "prior_consistency_gate": True,
+        "support_clip": [0.25, 2.0],
+    },
     "optimization_policy": "default",
     "restore_phase_best": False,
     "freeze_extrinsics_in_joint": False,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print per-sample and mean metrics from direct benchmark output folders."""
+"""Write rounded per-sample and mean metrics from benchmark output folders."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ FIELDS = (
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
+    parser.add_argument("--trajectory-camera", default="FRONT")
     args = parser.parse_args()
 
     metric_paths = sorted(args.root.glob("*/eval_metrics.json"))
@@ -28,16 +29,55 @@ def main() -> None:
         raise SystemExit(f"no eval_metrics.json files found under {args.root}")
 
     rows = []
+    samples = {}
     print("sample " + " ".join(name for name, _, _ in FIELDS))
     for path in metric_paths:
         with path.open("r", encoding="utf-8") as handle:
             metrics = json.load(handle)
-        values = [float(metrics[group][key]) for _, group, key in FIELDS]
+        values = [round(float(metrics[group][key]), 2) for _, group, key in FIELDS]
         rows.append(values)
-        print(path.parent.name, *(f"{value:.6f}" for value in values))
+        samples[path.parent.name] = {
+            "trajectory": {
+                key: values[index]
+                for index, (_, group, key) in enumerate(FIELDS)
+                if group == "trajectory"
+            },
+            "pcd_after_icp": {
+                key: values[index]
+                for index, (_, group, key) in enumerate(FIELDS)
+                if group == "pcd_after_icp"
+            },
+        }
+        print(path.parent.name, *(f"{value:.2f}" for value in values))
 
-    means = [sum(row[index] for row in rows) / len(rows) for index in range(len(FIELDS))]
-    print(f"MEAN({len(rows)})", *(f"{value:.6f}" for value in means))
+    # Benchmark summaries intentionally average the displayed per-sample
+    # values, rather than averaging their hidden full-precision counterparts.
+    means = [
+        round(sum(row[index] for row in rows) / len(rows), 2)
+        for index in range(len(FIELDS))
+    ]
+    print(f"MEAN({len(rows)})", *(f"{value:.2f}" for value in means))
+
+    summary = {
+        "num_samples": len(rows),
+        "trajectory_camera": args.trajectory_camera,
+        "samples": samples,
+        "average": {
+            "trajectory": {
+                key: means[index]
+                for index, (_, group, key) in enumerate(FIELDS)
+                if group == "trajectory"
+            },
+            "pcd_after_icp": {
+                key: means[index]
+                for index, (_, group, key) in enumerate(FIELDS)
+                if group == "pcd_after_icp"
+            },
+        },
+    }
+    output_path = args.root / "summary.json"
+    output_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(f"Wrote summary to {output_path}")
 
 
 if __name__ == "__main__":

@@ -61,6 +61,8 @@ class RigAwareData:
     visual_translation_time_b: np.ndarray
     visual_translation_direction: np.ndarray
     visual_translation_weight: np.ndarray
+    visual_translation_reliability: float
+    visual_translation_diagnostics: dict
 
 
 def _rotation_average(rotations):
@@ -88,6 +90,116 @@ def _weighted_rotation_average(rotations, weights):
         u[:, -1] *= -1.0
         out = u @ vt
     return out
+
+
+def _gate_visual_translation_edges(
+    translation,
+    body_rotations,
+    body_centers,
+    cfg,
+):
+    """Calibrate visual translation support and suppress inconsistent edges.
+
+    The reference direction comes only from the frozen reconstruction used to
+    initialize the optimizer. It is deliberately a soft, per-delta robust
+    gate: consistent visual measurements can still adjust the trajectory, but
+    a high essential-matrix inlier count cannot overwhelm the pose prior when
+    parallax is degenerate.
+    """
+    time_a, time_b, directions, raw_weights = translation
+    time_a = np.asarray(time_a, dtype=np.int64)
+    time_b = np.asarray(time_b, dtype=np.int64)
+    directions = np.asarray(directions, dtype=np.float64).reshape(-1, 3)
+    raw_weights = np.asarray(raw_weights, dtype=np.float64)
+    gate_enabled = bool(cfg.get("prior_consistency_gate", True))
+    if len(time_a) == 0:
+        return (*translation, {"enabled": gate_enabled, "num_edges": 0})
+
+    body_rotations = np.asarray(body_rotations, dtype=np.float64)
+    body_centers = np.asarray(body_centers, dtype=np.float64)
+    prior_world = body_centers[time_b] - body_centers[time_a]
+    prior_body = np.einsum(
+        "nij,nj->ni", body_rotations[time_a].transpose(0, 2, 1), prior_world
+    )
+    prior_norm = np.linalg.norm(prior_body, axis=-1)
+    direction_norm = np.linalg.norm(directions, axis=-1)
+    valid = (
+        np.isfinite(prior_body).all(axis=-1)
+        & np.isfinite(directions).all(axis=-1)
+        & np.isfinite(raw_weights)
+        & (prior_norm > 1e-8)
+        & (direction_norm > 1e-8)
+        & (raw_weights > 0.0)
+    )
+    time_a, time_b = time_a[valid], time_b[valid]
+    directions, raw_weights = directions[valid], raw_weights[valid]
+    prior_body, prior_norm = prior_body[valid], prior_norm[valid]
+    direction_norm = direction_norm[valid]
+    if len(time_a) == 0:
+        empty = (
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            np.empty((0, 3), dtype=np.float64),
+            np.empty(0, dtype=np.float64),
+        )
+        return (*empty, {"enabled": gate_enabled, "num_edges": 0})
+
+    directions = directions / direction_norm[:, None]
+    prior_direction = prior_body / prior_norm[:, None]
+    angular_residual = np.arccos(
+        np.clip(np.sum(directions * prior_direction, axis=-1), -1.0, 1.0)
+    )
+    deltas = time_b - time_a
+    clip = cfg.get("support_clip", [0.25, 2.0])
+    clip_min, clip_max = float(clip[0]), float(clip[1])
+    final_weights = np.empty_like(raw_weights)
+    ungated_weights = np.empty_like(raw_weights)
+    diagnostics_by_delta = {}
+
+    for delta in sorted(set(deltas.tolist())):
+        select = deltas == delta
+        residual = angular_residual[select]
+        support = raw_weights[select]
+        support_median = max(float(np.median(support)), 1e-12)
+        calibrated_support = np.clip(support / support_median, clip_min, clip_max)
+        median = float(np.median(residual))
+        mad = float(np.median(np.abs(residual - median)))
+        robust_scale = max(
+            1.4826 * mad,
+            float(np.percentile(residual, 75)) / 1.349,
+            np.deg2rad(0.5),
+        )
+        gate = (
+            1.0 / (1.0 + (residual / robust_scale) ** 2)
+            if gate_enabled
+            else np.ones_like(residual)
+        )
+        ungated_weights[select] = calibrated_support / np.sqrt(float(delta))
+        final_weights[select] = ungated_weights[select] * gate
+        diagnostics_by_delta[str(int(delta))] = {
+            "count": int(np.sum(select)),
+            "residual_median_deg": float(np.rad2deg(median)),
+            "residual_p90_deg": float(np.rad2deg(np.percentile(residual, 90))),
+            "residual_max_deg": float(np.rad2deg(np.max(residual))),
+            "robust_scale_deg": float(np.rad2deg(robust_scale)),
+            "gate_below_0p1": int(np.sum(gate < 0.1)),
+        }
+
+    reliability = float(
+        np.sum(final_weights) / max(float(np.sum(ungated_weights)), 1e-12)
+    )
+    diagnostics = {
+        "enabled": gate_enabled,
+        "num_edges": int(len(time_a)),
+        "num_invalid_edges": int(np.sum(~valid)),
+        "support_clip": [clip_min, clip_max],
+        "by_delta": diagnostics_by_delta,
+        "weight_min": float(np.min(final_weights)),
+        "weight_median": float(np.median(final_weights)),
+        "weight_max": float(np.max(final_weights)),
+        "reliability": reliability,
+    }
+    return time_a, time_b, directions, final_weights, diagnostics
 
 
 def _robust_pose_average(
@@ -493,13 +605,29 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
             # itself; do not expose a dataset-specific inlier-count knob.
             min_inliers=None,
         )
-        visual_translation = extract_visual_translation_directions(
-            image_root=image_root,
-            intrinsic_root=intrinsic_root,
-            camera_order=camera_order,
-            rig=np.stack(extr_r),
-            deltas=visual_cfg.get("deltas", [1]),
-        )
+        if float(cfg.get("lambda_visual_translation", 0.0)) > 0.0:
+            translation_cfg = cfg.get("visual_translation", {})
+            visual_translation = extract_visual_translation_directions(
+                image_root=image_root,
+                intrinsic_root=intrinsic_root,
+                camera_order=camera_order,
+                rig=np.stack(extr_r),
+                deltas=translation_cfg.get("deltas", [1, 2]),
+            )
+            visual_translation = _gate_visual_translation_edges(
+                visual_translation,
+                np.stack(body_rs),
+                np.stack(body_cs),
+                translation_cfg,
+            )
+        else:
+            visual_translation = (
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.int64),
+                np.empty((0, 3), dtype=np.float64),
+                np.empty(0, dtype=np.float64),
+                {},
+            )
     else:
         visual_rotation = (
             np.empty(0, dtype=np.int64),
@@ -510,7 +638,7 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
         )
         visual_translation = (
             np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64),
-            np.empty((0, 3), dtype=np.float64), np.empty(0, dtype=np.float64)
+            np.empty((0, 3), dtype=np.float64), np.empty(0, dtype=np.float64), {}
         )
 
     relative_rig = _build_relative_rig_edges(observations, ref_idx)
@@ -633,4 +761,8 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
         visual_translation_time_b=visual_translation[1],
         visual_translation_direction=visual_translation[2],
         visual_translation_weight=visual_translation[3],
+        visual_translation_reliability=float(
+            visual_translation[4].get("reliability", 1.0)
+        ),
+        visual_translation_diagnostics=visual_translation[4],
     )

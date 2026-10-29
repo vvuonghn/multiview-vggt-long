@@ -11,7 +11,8 @@ MODEL    VGGT, VGGT-Omega, Pi3, or Map (default: VGGT)
 
 Environment overrides:
   PYTHON_BIN, CUDA_VISIBLE_DEVICES, DATA_ROOT, OUTPUT_ROOT,
-  RUN_OUTPUT_DIR, POSE_OUTPUT_ROOT, CONFIG, PREFLIGHT_ONLY
+  RUN_OUTPUT_DIR, POSE_OUTPUT_ROOT, CONFIG, PREFLIGHT_ONLY,
+  CHUNK_BATCH_SIZE, JSON_ONLY
 EOF
 }
 
@@ -88,6 +89,7 @@ if [[ ! -f "${output_dir}/camera_poses_all_views.txt" ]]; then
         vggt-long-multiview-parallel.py \
         --image_dir "${image_dir}" \
         --config "${config}" \
+        --chunk_batch_size "${CHUNK_BATCH_SIZE:-1}" \
         --camera_order "${camera_order}" \
         --loop_camera "${traj_camera}" \
         --traj_camera "${traj_camera}" \
@@ -128,6 +130,11 @@ done
     echo "Missing expected point cloud: ${output_dir}/pcd/combined_pcd.ply" >&2
     exit 1
 }
+
+if [[ "${JSON_ONLY:-0}" == "1" ]]; then
+    echo "Metrics: ${output_dir}/eval_metrics.json"
+    exit 0
+fi
 
 mkdir -p "${pose_dir}"
 install -m 0644 "${output_dir}/camera_poses_all_views.txt" "${pose_dir}/camera_poses_all_views.txt"

@@ -1,0 +1,5 @@
+inherit_from: "configs/tuning/joint-visual-waymo-pose-refusion.yaml"
+
+Model:
+  rig_aware:
+    lambda_visual_translation: 0.25

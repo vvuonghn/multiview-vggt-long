@@ -1,0 +1,7 @@
+inherit_from: "configs/tuning/joint-visual-waymo-pose-refusion.yaml"
+
+# Conservative visual-translation ablation. Rotation keeps the selected
+# Waymo weight (3.0); translation is tuned independently to protect RTE.
+Model:
+  rig_aware:
+    lambda_visual_translation: 0.10

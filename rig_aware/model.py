@@ -121,6 +121,14 @@ class RigAwareJointModel(torch.nn.Module):
         ):
             value = getattr(data, name, [])
             self.register_buffer(name, torch.as_tensor(value, dtype=dtype, device=device))
+        self.register_buffer(
+            "visual_translation_reliability",
+            torch.as_tensor(
+                getattr(data, "visual_translation_reliability", 1.0),
+                dtype=dtype,
+                device=device,
+            ),
+        )
 
     def sim3(self):
         chunk_count = self.chunk_log_scale.shape[0]
@@ -551,6 +559,8 @@ class RigAwareJointModel(torch.nn.Module):
             return {"visual_translation": zero, "visual_translation_rmse": zero}
         body_rotation, body_center, _, _ = self.rig()
         ra = body_rotation[self.visual_translation_time_a]
+        if not self.cfg.get("visual_translation_updates_rotation", False):
+            ra = ra.detach()
         delta = body_center[self.visual_translation_time_b] - body_center[self.visual_translation_time_a]
         predicted = torch.nn.functional.normalize(torch.einsum("nij,nj->ni", ra.transpose(-1, -2), delta), dim=-1)
         direction = torch.nn.functional.normalize(self.visual_translation_direction, dim=-1)
@@ -567,8 +577,11 @@ class RigAwareJointModel(torch.nn.Module):
         length_residual = (current_length - prior_length) / step_scale
         squared = torch.sum(direction_residual ** 2, dim=-1) + 0.25 * length_residual ** 2
         weight = self.visual_translation_weight / self.visual_translation_weight.mean().clamp_min(1e-12)
+        reliability = self.visual_translation_reliability.clamp(0.0, 1.0)
         return {
-            "visual_translation": self.robust_mean(squared, float(self.cfg["sigma_pose_graph_translation"]), weight),
+            "visual_translation": reliability * self.robust_mean(
+                squared, float(self.cfg["sigma_pose_graph_translation"]), weight
+            ),
             "visual_translation_rmse": torch.sqrt((squared * weight).sum() / weight.sum().clamp_min(1e-12)),
         }
 
@@ -658,7 +671,8 @@ class RigAwareJointModel(torch.nn.Module):
             + float(self.cfg["lambda_intrinsic_prior"]) * losses["intrinsic_prior"]
             + float(self.cfg["lambda_extrinsic_prior"]) * losses["extrinsic_prior"]
             + float(self.cfg["lambda_visual_rotation"]) * losses["visual_rotation"]
-            + float(self.cfg["lambda_visual_rotation"]) * losses["visual_translation"]
+            + float(self.cfg.get("lambda_visual_translation", 0.0))
+            * losses["visual_translation"]
         )
         losses["total"] = total
         return losses

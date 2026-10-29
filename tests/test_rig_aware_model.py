@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from rig_aware.config import DEFAULT_RIG_AWARE_CONFIG
+from rig_aware.data import _gate_visual_translation_edges
 from rig_aware.model import RigAwareJointModel
 
 
@@ -68,6 +69,31 @@ def _make_model(data):
 
 
 class RigAwareModelTest(unittest.TestCase):
+    def test_visual_translation_gate_suppresses_high_support_outlier(self):
+        translation = (
+            np.array([0, 1, 2, 3], dtype=np.int64),
+            np.array([1, 2, 3, 4], dtype=np.int64),
+            np.array(
+                [[1.0, 0.0, 0.0], [1.0, 0.02, 0.0], [1.0, -0.01, 0.0], [0.0, 1.0, 0.0]],
+                dtype=np.float64,
+            ),
+            np.array([20.0, 20.0, 20.0, 1000.0], dtype=np.float64),
+        )
+        rotations = np.repeat(np.eye(3, dtype=np.float64)[None], 5, axis=0)
+        centers = np.zeros((5, 3), dtype=np.float64)
+        centers[:, 0] = np.arange(5, dtype=np.float64)
+
+        gated = _gate_visual_translation_edges(
+            translation,
+            rotations,
+            centers,
+            {"prior_consistency_gate": True, "support_clip": [0.25, 2.0]},
+        )
+
+        self.assertLess(gated[3][-1], 0.1 * np.median(gated[3][:-1]))
+        self.assertEqual(gated[4]["by_delta"]["1"]["gate_below_0p1"], 1)
+        self.assertLess(gated[4]["reliability"], 1.0)
+
     def test_front_anchor_and_relative_rig_are_zero_for_consistent_rig(self):
         model = _make_model(_make_data())
 
@@ -254,6 +280,49 @@ class RigAwareModelTest(unittest.TestCase):
             model.body_rotvec[1, 2] += 0.1
         visual = model.visual_rotation_loss()
         self.assertGreater(visual["visual_rotation"].item(), 0.0)
+
+    def test_visual_rotation_weight_does_not_enable_translation_factor(self):
+        data = _make_data(time_count=2)
+        data.body_center_init[1] = np.array([1.0, 0.0, 0.0])
+        data.visual_translation_time_a = np.array([0], dtype=np.int64)
+        data.visual_translation_time_b = np.array([1], dtype=np.int64)
+        data.visual_translation_direction = np.array([[0.0, 1.0, 0.0]])
+        data.visual_translation_weight = np.array([1.0])
+        model = _make_model(data)
+        model.cfg["lambda_visual_rotation"] = 3.0
+        model.cfg["lambda_visual_translation"] = 0.0
+
+        rotation_only = model()
+        self.assertGreater(rotation_only["visual_translation"].item(), 0.0)
+
+        model.cfg["lambda_visual_translation"] = 2.0
+        with_translation = model()
+        expected_delta = 2.0 * rotation_only["visual_translation"]
+        self.assertTrue(
+            torch.allclose(
+                with_translation["total"] - rotation_only["total"],
+                expected_delta,
+                atol=1e-12,
+                rtol=1e-12,
+            )
+        )
+
+    def test_visual_translation_does_not_update_rotation_by_default(self):
+        data = _make_data(time_count=2)
+        data.body_center_init[1] = np.array([1.0, 0.0, 0.0])
+        data.body_rotvec_init[0, 2] = 0.2
+        data.visual_translation_time_a = np.array([0], dtype=np.int64)
+        data.visual_translation_time_b = np.array([1], dtype=np.int64)
+        data.visual_translation_direction = np.array([[0.0, 1.0, 0.0]])
+        data.visual_translation_weight = np.array([1.0])
+        model = _make_model(data)
+
+        loss = model.visual_translation_loss()["visual_translation"]
+        loss.backward()
+
+        self.assertIsNone(model.body_rotvec.grad)
+        self.assertIsNotNone(model.body_center.grad)
+        self.assertGreater(torch.linalg.norm(model.body_center.grad).item(), 0.0)
 
 
 if __name__ == "__main__":

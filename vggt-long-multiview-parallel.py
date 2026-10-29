@@ -2076,12 +2076,18 @@ if __name__ == '__main__':
                         help='Camera folder name whose poses are written to camera_poses.txt')
     parser.add_argument('--save_dir', type=str, required=False, default=None,
                         help='Directory where this run will be written. Defaults to exps/<image_dir>/<time>.')
+    parser.add_argument('--chunk_batch_size', type=int, required=False, default=None,
+                        help='Number of regular chunks to infer in one backbone batch. Overrides Model.chunk_batch_size.')
     parser.add_argument('--disable_sky_mask', action='store_true',
                         help='Disable non-sky masking. By default, sky mask is applied like TALO.')
     args = parser.parse_args()
 
     config = load_config(args.config)
     model_config = config.get('Model', {})
+    if args.chunk_batch_size is not None:
+        if args.chunk_batch_size < 1:
+            parser.error('--chunk_batch_size must be at least 1')
+        model_config['chunk_batch_size'] = args.chunk_batch_size
     camera_order = args.camera_order if args.camera_order is not None else model_config.get('camera_order')
     loop_camera = args.loop_camera if args.loop_camera is not None else model_config.get('loop_camera', 'FRONT')
     traj_camera = args.traj_camera if args.traj_camera is not None else model_config.get('traj_camera', 'FRONT')
