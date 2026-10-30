@@ -1,0 +1,6 @@
+inherit_from: "configs/one-stage-overlap.yaml"
+
+Model:
+  rig_aware:
+    point_edges_per_pair: 100000
+    lambda_point: 10.0

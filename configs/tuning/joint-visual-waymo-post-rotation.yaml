@@ -1,0 +1,12 @@
+inherit_from: "configs/tuning/joint-visual-waymo-pose-refusion-vt-0p25.yaml"
+
+# Start from the selected pairwise-Sim3-initialized global rig-aware solution,
+# then relinearize only chunk/body rotations. Translation, scale and the shared
+# rig stay fixed at the joint checkpoint, so the RRE polish cannot create the
+# ATE drift observed in the unrestricted overlap full-opt pass.
+Model:
+  rig_aware:
+    post_rotation_refine: true
+    post_rotation_iterations: 160
+    post_rotation_learning_rate: 0.002
+    post_rotation_early_stop_patience: 50

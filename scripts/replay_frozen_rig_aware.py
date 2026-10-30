@@ -102,9 +102,14 @@ def absolute_to_sequential(absolute):
     return sequential
 
 
-def materialize_outputs(output: Path, result, metadata, camera_order: list[str]):
-    export = result["export"]
-    time_to_idx = {int(value): idx for idx, value in enumerate(result["data"].time_values)}
+def materialize_outputs(
+    output: Path,
+    export,
+    time_values,
+    metadata,
+    camera_order: list[str],
+):
+    time_to_idx = {int(value): idx for idx, value in enumerate(time_values)}
     poses, intrinsics = [], []
     for meta in metadata:
         time = time_to_idx[int(meta["time_idx"])]
@@ -169,18 +174,37 @@ def refine_centers_with_visual_directions(result, image_root: Path, intrinsic_ro
     }
 
 
-def refusion(source: Path, output: Path, result, poses, frame_indices, config):
+def refusion(source: Path, output: Path, export, poses, frame_indices, config):
     point_config = config["Model"]["Pointcloud_Save"]
     pcd_dir = output / "pcd"
     pcd_dir.mkdir(exist_ok=True)
-    diagnostics = {"chunks": [], "method": "cycle-gated visual factors + scaled pose re-fusion"}
+    center_mode = config.get("Model", {}).get("rig_aware", {}).get(
+        "refusion_center_mode", "body_pose"
+    )
+    if center_mode not in ("body_pose", "chunk_observation"):
+        raise ValueError(f"unsupported rig_aware.refusion_center_mode: {center_mode}")
+    diagnostics = {
+        "chunks": [],
+        "method": "cycle-gated visual factors + scaled pose re-fusion",
+        "center_mode": center_mode,
+    }
     for chunk, global_indices in enumerate(frame_indices):
         data = np.load(source / "_tmp_results_unaligned" / f"chunk_{chunk}.npy", allow_pickle=True).item()
         points = np.asarray(data["world_points"]).copy()
         old_poses = np.asarray(data["extrinsic"])
-        scale = float(result["export"]["chunk_scale"][chunk])
+        scale = float(export["chunk_scale"][chunk])
+        chunk_rotation = export["chunk_rotation"][chunk]
+        chunk_translation = export["chunk_translation"][chunk]
         for local, global_index in enumerate(global_indices):
-            points[local] = transform_frame_points(points[local], old_poses[local], poses[global_index], scale)
+            new_pose = poses[global_index].copy()
+            if center_mode == "chunk_observation":
+                new_pose[:3, 3] = (
+                    scale * (chunk_rotation @ old_poses[local, :3, 3])
+                    + chunk_translation
+                )
+            points[local] = transform_frame_points(
+                points[local], old_poses[local], new_pose, scale
+            )
         confidence = np.asarray(data["world_points_conf"])
         valid = confidence[np.isfinite(confidence) & (confidence > 0)]
         percentile = float(point_config["conf_threshold_coef"])
@@ -205,6 +229,16 @@ def main():
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--camera-order", required=True)
     parser.add_argument("--traj-camera", required=True)
+    parser.add_argument(
+        "--materialize-checkpoint",
+        choices=("chunk_wise", "full_opt", "both"),
+        default="both",
+    )
+    parser.add_argument(
+        "--load-checkpoints",
+        action="store_true",
+        help="Reuse compact checkpoint NPZ files already written to --output.",
+    )
     args = parser.parse_args()
     camera_order = [value.strip() for value in args.camera_order.split(",") if value.strip()]
     args.output.mkdir(parents=True, exist_ok=True)
@@ -212,32 +246,87 @@ def main():
         args.source / "multiview_frame_manifest.csv", camera_order
     )
     config = load_config(str(args.config))
-    absolute = recover_absolute_sim3(args.source, chunk_times, time_values, len(camera_order))
-    runner = SimpleNamespace(
-        config=config,
-        is_multiview=True,
-        active_camera_order=camera_order,
-        traj_camera=args.traj_camera,
-        img_meta=metadata,
-        chunk_indices=[(min(values), max(values) + 1) for values in frame_indices],
-        chunk_frame_indices=frame_indices,
-        result_unaligned_dir=str(args.source / "_tmp_results_unaligned"),
-        output_dir=str(args.output),
-        img_dir=str(args.data / "image"),
-        loop_sim3_list=[],
+    if args.load_checkpoints:
+        checkpoint_exports = {
+            checkpoint: dict(
+                np.load(
+                    args.output / f"checkpoint_{checkpoint}.npz",
+                    allow_pickle=False,
+                )
+            )
+            for checkpoint in ("chunk_wise", "full_opt")
+        }
+    else:
+        absolute = recover_absolute_sim3(
+            args.source, chunk_times, time_values, len(camera_order)
+        )
+        runner = SimpleNamespace(
+            config=config,
+            is_multiview=True,
+            active_camera_order=camera_order,
+            traj_camera=args.traj_camera,
+            img_meta=metadata,
+            chunk_indices=[
+                (min(values), max(values) + 1) for values in frame_indices
+            ],
+            chunk_frame_indices=frame_indices,
+            result_unaligned_dir=str(args.source / "_tmp_results_unaligned"),
+            output_dir=str(args.output),
+            img_dir=str(args.data / "image"),
+            loop_sim3_list=[],
+        )
+        runner._resolve_active_camera = (
+            lambda name: name if name in camera_order else None
+        )
+        runner._chunk_image_indices = lambda chunk: frame_indices[chunk]
+
+        def overlap(chunk):
+            local_a, local_b = shared_local_indices(
+                frame_indices[chunk], frame_indices[chunk + 1]
+            )
+            alignment_count = int(
+                config["Model"].get("chunk_alignment_timesteps", 6)
+            ) * len(camera_order)
+            return local_a[-alignment_count:], local_b[-alignment_count:]
+
+        runner._overlap_local_indices = overlap
+        result = optimize_rig_aware_from_runner(
+            runner, absolute_to_sequential(absolute)
+        )
+        checkpoint_exports = result.get(
+            "checkpoint_exports",
+            {"chunk_wise": result["export"], "full_opt": result["export"]},
+        )
+        for checkpoint, export in checkpoint_exports.items():
+            np.savez(
+                args.output / f"checkpoint_{checkpoint}.npz",
+                **export,
+            )
+
+    checkpoints = (
+        ("chunk_wise", "full_opt")
+        if args.materialize_checkpoint == "both"
+        else (args.materialize_checkpoint,)
     )
-    runner._resolve_active_camera = lambda name: name if name in camera_order else None
-    runner._chunk_image_indices = lambda chunk: frame_indices[chunk]
-
-    def overlap(chunk):
-        local_a, local_b = shared_local_indices(frame_indices[chunk], frame_indices[chunk + 1])
-        alignment_count = int(config["Model"].get("chunk_alignment_timesteps", 6)) * len(camera_order)
-        return local_a[-alignment_count:], local_b[-alignment_count:]
-
-    runner._overlap_local_indices = overlap
-    result = optimize_rig_aware_from_runner(runner, absolute_to_sequential(absolute))
-    poses = materialize_outputs(args.output, result, metadata, camera_order)
-    refusion(args.source, args.output, result, poses, frame_indices, config)
+    for checkpoint in checkpoints:
+        checkpoint_dir = args.output / checkpoint
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        export = checkpoint_exports[checkpoint]
+        poses = materialize_outputs(
+            checkpoint_dir,
+            export,
+            time_values,
+            metadata,
+            camera_order,
+        )
+        refusion(
+            args.source,
+            checkpoint_dir,
+            export,
+            poses,
+            frame_indices,
+            config,
+        )
 
 
 if __name__ == "__main__":

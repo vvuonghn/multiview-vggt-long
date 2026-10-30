@@ -1,0 +1,10 @@
+inherit_from: "configs/tuning/one-stage-overlap-point-10.yaml"
+
+Model:
+  rig_aware:
+    # Match the robust scale used by the proven overlap Sim(3) IRLS, while
+    # optimizing that residual jointly with body poses and the shared rig.
+    sigma_point: 0.10
+    # Fixed-lag streaming: retain only the geometric separator.  Replaying all
+    # old translation factors over-constrained the trajectory on the dev run.
+    lambda_overlap_replay: 0.0

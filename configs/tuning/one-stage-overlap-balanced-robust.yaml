@@ -1,0 +1,9 @@
+inherit_from: "configs/tuning/one-stage-overlap-motion.yaml"
+
+Model:
+  rig_aware:
+    # Same quadratic curvature as lambda=10, sigma=1, but an IRLS-compatible
+    # 10 cm transition that suppresses dynamic/outlier correspondences.
+    lambda_point: 0.10
+    sigma_point: 0.10
+    point_confidence_percentile: null

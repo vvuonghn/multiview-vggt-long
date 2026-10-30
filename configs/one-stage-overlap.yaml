@@ -1,0 +1,26 @@
+inherit_from: "configs/multiview-waymo.yaml"
+
+Model:
+  # Loop constraints remain disabled. Adjacent robust Sim(3) estimates are
+  # used only to initialize the still-trainable joint state.
+  loop_enable: false
+  rig_aware:
+    optimization_policy: overlap_one_stage
+    overlap_use_pairwise_sim3_init: true
+    staged_optimization: false
+    restore_phase_best: false
+    overlap_one_stage_iterations: 160
+    overlap_one_stage_learning_rate: 0.008
+    robust_loss: huber
+    optimize_chunk_scale: true
+    optimize_extrinsic: true
+    lambda_overlap_chunk_state: 10.0
+    lambda_overlap_rig_state: 5.0
+    lambda_overlap_body_state: 2.0
+    lambda_overlap_replay: 1.0
+    lambda_visual_rotation: 3.0
+    sigma_visual_rotation: 0.025
+    visual_rotation:
+      enable: true
+      deltas: [1, 2, 4, 8]
+      min_inliers: 10

@@ -1,0 +1,7 @@
+inherit_from: "configs/tuning/one-stage-overlap-balanced-robust.yaml"
+
+Model:
+  rig_aware:
+    # Preserve local camera centers for geometry because VGGT camera baselines
+    # are not perfectly rigid, while retaining optimized body/rig rotations.
+    refusion_center_mode: chunk_observation

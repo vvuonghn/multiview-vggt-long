@@ -22,6 +22,7 @@ DEFAULT_RIG_AWARE_CONFIG = {
     "dtype": "float32",
     "print_every": 25,
     "point_edges_per_pair": 20000,
+    "point_confidence_percentile": None,
     "reproj_points_per_frame": 256,
     "seed": 42,
     "robust_loss": "cauchy",
@@ -96,6 +97,35 @@ DEFAULT_RIG_AWARE_CONFIG = {
         "support_clip": [0.25, 2.0],
     },
     "optimization_policy": "default",
+    # Streaming one-stage policy.  Each adjacent chunk pair is optimized with
+    # one coupled Sim(3)-body-rig objective.  A robust pairwise Sim(3) may be
+    # used only as x0; it remains fully trainable in the joint solve.
+    "overlap_use_pairwise_sim3_init": False,
+    "overlap_one_stage_iterations": 120,
+    "overlap_one_stage_learning_rate": 0.01,
+    # After the streaming windows have supplied a stable initialization, run
+    # one sparse batch refinement over every accumulated overlap factor.  This
+    # is the same Sim(3)-body-rig objective with all windows relinearized at
+    # once, not a second pairwise alignment pipeline.
+    "overlap_full_optimize": True,
+    "overlap_full_iterations": 120,
+    "overlap_full_learning_rate": 0.0025,
+    "overlap_full_early_stop_patience": 40,
+    # Optional RRE-first polish after the regular global joint solve.  Chunk
+    # and body rotations remain coupled by the same rig/visual factors while
+    # translation, scale and the shared rig are held at the selected joint
+    # checkpoint, preventing a lower rotation loss from introducing ATE drift.
+    "post_rotation_refine": False,
+    "post_rotation_iterations": 120,
+    "post_rotation_learning_rate": 0.002,
+    "post_rotation_early_stop_patience": 40,
+    "lambda_overlap_chunk_state": 10.0,
+    "lambda_overlap_rig_state": 5.0,
+    "lambda_overlap_body_state": 2.0,
+    # Keep earlier overlap factors alive while a new window is added.  This is
+    # incremental smoothing of one objective (not a second alignment stage),
+    # and lets the single shared rig variable see every processed region.
+    "lambda_overlap_replay": 1.0,
     "restore_phase_best": False,
     "freeze_extrinsics_in_joint": False,
     "min_depth": 1e-6,

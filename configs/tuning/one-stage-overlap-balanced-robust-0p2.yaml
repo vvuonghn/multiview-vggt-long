@@ -1,0 +1,9 @@
+inherit_from: "configs/tuning/one-stage-overlap-motion.yaml"
+
+Model:
+  rig_aware:
+    # Preserve inlier curvature lambda/sigma^2=10 while using a less
+    # aggressive robust transition than the 10 cm candidate.
+    lambda_point: 0.40
+    sigma_point: 0.20
+    point_confidence_percentile: null

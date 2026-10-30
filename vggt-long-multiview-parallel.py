@@ -1393,9 +1393,25 @@ class VGGT_Long:
         del self.model # Save GPU Memory
         torch.cuda.empty_cache()
 
+        one_stage_overlap = (
+            self.config.get("Model", {}).get("rig_aware", {}).get("optimization_policy")
+            == "overlap_one_stage"
+        )
+        if one_stage_overlap:
+            print(
+                "[RigAware one-stage] Skipping pairwise Sim(3) estimation; "
+                "adjacent chunks will be coupled directly by overlap factors."
+            )
+
         # import pdb; pdb.set_trace()
         print("Aligning all the chunks...")
         for chunk_idx in range(len(self.chunk_indices)-1):
+
+            if one_stage_overlap:
+                self.sim3_list.append(
+                    (1.0, np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64))
+                )
+                continue
 
             print(f"Aligning {chunk_idx} and {chunk_idx+1} (Total {len(self.chunk_indices)-1})")
             chunk_data1 = np.load(os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx}.npy"), allow_pickle=True).item()
@@ -1481,7 +1497,7 @@ class VGGT_Long:
             self.sim3_list.append((s, R, t))
 
 
-        if self.loop_enable:
+        if self.loop_enable and not one_stage_overlap:
             for item in self.loop_predict_list:
                 chunk_idx_a = item[0][0]
                 chunk_idx_b = item[0][2]
@@ -1613,7 +1629,7 @@ class VGGT_Long:
                 self.loop_sim3_list.append((chunk_idx_a, chunk_idx_b, (s_ab, R_ab, t_ab)))
 
 
-        if self.loop_enable:
+        if self.loop_enable and not one_stage_overlap:
             input_abs_poses = self.loop_optimizer.sequential_to_absolute_poses(self.sim3_list)
             self.sim3_list = self.loop_optimizer.optimize(self.sim3_list, self.loop_sim3_list)
             optimized_abs_poses = self.loop_optimizer.sequential_to_absolute_poses(self.sim3_list)
@@ -1642,7 +1658,7 @@ class VGGT_Long:
             save_path = os.path.join(self.output_dir, 'sim3_opt_result.png')
             plt.savefig(save_path, dpi=300, bbox_inches='tight')
             plt.close()
-        if self.loop_enable and bool(
+        if self.loop_enable and not one_stage_overlap and bool(
             self.config.get("Model", {}).get("rig_aware", {}).get("enable", False)
         ):
             print(

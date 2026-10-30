@@ -22,11 +22,13 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
     parser.add_argument("--trajectory-camera", default="FRONT")
+    parser.add_argument("--metrics-name", default="eval_metrics.json")
+    parser.add_argument("--output-name", default="summary.json")
     args = parser.parse_args()
 
-    metric_paths = sorted(args.root.glob("*/eval_metrics.json"))
+    metric_paths = sorted(args.root.glob(f"*/{args.metrics_name}"))
     if not metric_paths:
-        raise SystemExit(f"no eval_metrics.json files found under {args.root}")
+        raise SystemExit(f"no {args.metrics_name} files found under {args.root}")
 
     rows = []
     samples = {}
@@ -75,7 +77,7 @@ def main() -> None:
             },
         },
     }
-    output_path = args.root / "summary.json"
+    output_path = args.root / args.output_name
     output_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote summary to {output_path}")
 

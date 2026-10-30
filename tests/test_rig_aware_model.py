@@ -1,4 +1,6 @@
 import math
+import json
+import tempfile
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
@@ -9,6 +11,10 @@ import torch
 from rig_aware.config import DEFAULT_RIG_AWARE_CONFIG
 from rig_aware.data import _gate_visual_translation_edges
 from rig_aware.model import RigAwareJointModel
+from rig_aware.optimizer import (
+    _optimize_overlap_one_stage,
+    _post_rotation_refinement,
+)
 
 
 def _empty(shape, dtype=np.float64):
@@ -20,6 +26,8 @@ def _make_data(chunk_count=1, time_count=1):
     return SimpleNamespace(
         camera_order=["FRONT", "SIDE"],
         reference_camera="FRONT",
+        chunk_ranges=[(idx, idx + 1) for idx in range(chunk_count)],
+        time_values=np.arange(time_count, dtype=np.int64),
         obs_chunk=np.array([0, 0], dtype=np.int64),
         obs_time=np.array([0, 0], dtype=np.int64),
         obs_camera=np.array([0, 1], dtype=np.int64),
@@ -59,6 +67,17 @@ def _make_data(chunk_count=1, time_count=1):
         pose_graph_rotation=_empty((0, 3, 3)),
         pose_graph_translation=_empty((0, 3)),
         pose_graph_weight=_empty(0),
+        visual_rotation_time_a=_empty(0, np.int64),
+        visual_rotation_time_b=_empty(0, np.int64),
+        visual_rotation=_empty((0, 3, 3)),
+        visual_rotation_weight=_empty(0),
+        visual_rotation_diagnostics={},
+        visual_translation_time_a=_empty(0, np.int64),
+        visual_translation_time_b=_empty(0, np.int64),
+        visual_translation_direction=_empty((0, 3)),
+        visual_translation_weight=_empty(0),
+        visual_translation_reliability=1.0,
+        visual_translation_diagnostics={},
     )
 
 
@@ -69,6 +88,172 @@ def _make_model(data):
 
 
 class RigAwareModelTest(unittest.TestCase):
+    def test_post_rotation_refinement_does_not_move_translation_scale_or_rig(self):
+        model = _make_model(_make_data())
+        with torch.no_grad():
+            model.body_rotvec[0, 2] = 0.1
+        cfg = deepcopy(model.cfg)
+        cfg.update(
+            {
+                "post_rotation_refine": True,
+                "post_rotation_iterations": 40,
+                "post_rotation_learning_rate": 0.01,
+                "post_rotation_early_stop_patience": 20,
+                "print_every": 100,
+            }
+        )
+        unchanged = {
+            "chunk_log_scale": model.chunk_log_scale.detach().clone(),
+            "chunk_translation": model.chunk_translation.detach().clone(),
+            "body_center": model.body_center.detach().clone(),
+            "extrinsic_rotvec": model.extrinsic_rotvec.detach().clone(),
+            "extrinsic_translation": model.extrinsic_translation.detach().clone(),
+        }
+
+        diagnostics, _ = _post_rotation_refinement(model, cfg, [], 0)
+
+        self.assertLess(
+            diagnostics["best_objective"], diagnostics["initial_objective"]
+        )
+        for name, expected in unchanged.items():
+            self.assertTrue(torch.equal(getattr(model, name), expected), name)
+
+    def test_overlap_optimizer_preserves_pairwise_sim3_initialization(self):
+        data = _make_data(chunk_count=2, time_count=1)
+        data.chunk_translation_init[1, 0] = 2.0
+        cfg = deepcopy(DEFAULT_RIG_AWARE_CONFIG)
+        cfg.update(
+            {
+                "dtype": "float64",
+                "overlap_use_pairwise_sim3_init": True,
+                "overlap_one_stage_iterations": 0,
+                "overlap_full_optimize": False,
+            }
+        )
+        model = RigAwareJointModel(data, cfg, device=torch.device("cpu"))
+        with tempfile.TemporaryDirectory() as output_dir:
+            result = _optimize_overlap_one_stage(model, data, cfg, output_dir)
+            with open(f"{output_dir}/rig_aware/diagnostics.json") as f:
+                diagnostics = json.load(f)
+
+        self.assertTrue(diagnostics["pairwise_sim3_initialization"])
+        self.assertEqual(diagnostics["initialization"], "robust_pairwise_sim3_x0")
+        self.assertAlmostEqual(
+            result["checkpoint_exports"]["chunk_wise"]["chunk_translation"][1, 0],
+            2.0,
+            places=8,
+        )
+
+    def test_overlap_optimizer_passes_hidden_state_across_three_chunks(self):
+        data = _make_data(chunk_count=3, time_count=4)
+        identity = np.eye(3, dtype=np.float64)
+        observations = []
+        # Chunk-local origins advance by one metre.  Consecutive chunks share
+        # one timestamp, so the expected global translations are 0, 1, 2.
+        for chunk_idx, times in enumerate(((0, 1), (1, 2), (2, 3))):
+            for time_idx in times:
+                local_front = float(time_idx - chunk_idx)
+                observations.extend(
+                    [
+                        (chunk_idx, time_idx, 0, local_front),
+                        (chunk_idx, time_idx, 1, local_front + 1.0),
+                    ]
+                )
+        data.obs_chunk = np.array([v[0] for v in observations], dtype=np.int64)
+        data.obs_time = np.array([v[1] for v in observations], dtype=np.int64)
+        data.obs_camera = np.array([v[2] for v in observations], dtype=np.int64)
+        data.obs_rotation = np.stack([identity] * len(observations))
+        data.obs_center = np.array([[v[3], 0.0, 0.0] for v in observations])
+        data.point_chunk_a = np.array([0, 1], dtype=np.int64)
+        data.point_chunk_b = np.array([1, 2], dtype=np.int64)
+        data.point_a = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+        data.point_b = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+        data.point_weight = np.ones(2, dtype=np.float64)
+        data.rig_rel_chunk = _empty(0, np.int64)
+        data.rig_rel_camera = _empty(0, np.int64)
+        data.rig_rel_ref_rotation = _empty((0, 3, 3))
+        data.rig_rel_ref_center = _empty((0, 3))
+        data.rig_rel_cam_rotation = _empty((0, 3, 3))
+        data.rig_rel_cam_center = _empty((0, 3))
+
+        cfg = deepcopy(DEFAULT_RIG_AWARE_CONFIG)
+        cfg.update(
+            {
+                "dtype": "float64",
+                "robust_loss": "huber",
+                "overlap_one_stage_iterations": 100,
+                "overlap_one_stage_learning_rate": 0.03,
+                "overlap_full_iterations": 60,
+                "overlap_full_learning_rate": 0.01,
+                "optimize_chunk_scale": False,
+                "optimize_extrinsic": False,
+                "lambda_point": 2.0,
+                "lambda_overlap_chunk_state": 20.0,
+                "print_every": 200,
+            }
+        )
+        model = RigAwareJointModel(data, cfg, device=torch.device("cpu"))
+        with tempfile.TemporaryDirectory() as output_dir:
+            result = _optimize_overlap_one_stage(model, data, cfg, output_dir)
+            with open(f"{output_dir}/rig_aware/diagnostics.json") as f:
+                diagnostics = json.load(f)
+
+        translations = result["export"]["chunk_translation"][:, 0]
+        self.assertEqual(diagnostics["window_count"], 2)
+        self.assertEqual(len(diagnostics["hidden_states"]), 2)
+        self.assertFalse(diagnostics["pairwise_sim3_initialization"])
+        self.assertEqual(
+            set(result["checkpoint_exports"]), {"chunk_wise", "full_opt"}
+        )
+        self.assertLessEqual(
+            diagnostics["full_opt"]["overlap_objective"],
+            diagnostics["chunk_wise"]["overlap_objective"] + 1e-10,
+        )
+        self.assertAlmostEqual(translations[0], 0.0, places=8)
+        self.assertGreater(translations[1], 0.5)
+        self.assertGreater(translations[2], translations[1] + 0.5)
+
+    def test_overlap_window_jointly_couples_chunk_body_and_rig(self):
+        data = _make_data(chunk_count=2, time_count=1)
+        identity = np.eye(3, dtype=np.float64)
+        data.obs_chunk = np.array([0, 0, 1, 1], dtype=np.int64)
+        data.obs_time = np.array([0, 0, 0, 0], dtype=np.int64)
+        data.obs_camera = np.array([0, 1, 0, 1], dtype=np.int64)
+        data.obs_rotation = np.stack([identity] * 4)
+        # Chunk 1 uses a local origin shifted by -2 m.  Its correct global
+        # Sim(3) translation is therefore +2 m.
+        data.obs_center = np.array(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [-2.0, 0.0, 0.0], [-1.0, 0.0, 0.0]],
+            dtype=np.float64,
+        )
+        data.point_chunk_a = np.array([0], dtype=np.int64)
+        data.point_chunk_b = np.array([1], dtype=np.int64)
+        data.point_a = np.array([[0.0, 0.0, 0.0]], dtype=np.float64)
+        data.point_b = np.array([[-2.0, 0.0, 0.0]], dtype=np.float64)
+        data.point_weight = np.array([1.0], dtype=np.float64)
+        model = _make_model(data)
+        model.cfg["robust_loss"] = "huber"
+        model.cfg["lambda_point"] = 1.0
+
+        initial = model.overlap_window_loss(0, 1)
+        initial["total"].backward()
+
+        self.assertGreater(initial["point_rmse"].item(), 1.0)
+        self.assertGreater(
+            torch.linalg.norm(model.chunk_translation.grad[1]).item(), 0.0
+        )
+        self.assertGreater(torch.linalg.norm(model.body_center.grad).item(), 0.0)
+        self.assertGreater(
+            torch.linalg.norm(model.extrinsic_translation.grad).item(), 0.0
+        )
+
+        model.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            model.chunk_translation[1, 0] = 2.0
+        aligned = model.overlap_window_loss(0, 1)
+        self.assertLess(aligned["total"].item(), initial["total"].item())
+        self.assertLess(aligned["point_rmse"].item(), 1e-10)
+
     def test_visual_translation_gate_suppresses_high_support_outlier(self):
         translation = (
             np.array([0, 1, 2, 3], dtype=np.int64),

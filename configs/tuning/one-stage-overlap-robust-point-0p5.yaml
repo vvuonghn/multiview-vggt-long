@@ -1,0 +1,7 @@
+inherit_from: "configs/tuning/one-stage-overlap-balanced-robust.yaml"
+
+Model:
+  rig_aware:
+    # Keep the 10 cm robust transition and increase only reliable-point
+    # curvature so overlap geometry wins over biased center factors.
+    lambda_point: 0.50

@@ -67,6 +67,17 @@ def main() -> None:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--camera-order", required=True)
+    parser.add_argument(
+        "--geometry-mode",
+        choices=("body_pose", "body_rotation_chunk_center", "chunk_sim3"),
+        default="body_pose",
+        help=(
+            "body_pose reprojects every point map through the optimized camera pose; "
+            "body_rotation_chunk_center keeps optimized rotations but preserves each "
+            "Sim(3)-mapped local camera center; "
+            "chunk_sim3 applies only the optimized chunk similarity transform"
+        ),
+    )
     args = parser.parse_args()
 
     cameras = [value.strip() for value in args.camera_order.split(",") if value.strip()]
@@ -89,6 +100,8 @@ def main() -> None:
         )
     with np.load(alignment_path) as alignment:
         chunk_scales = np.asarray(alignment["chunk_scale"], dtype=np.float64)
+        chunk_rotations = np.asarray(alignment["chunk_rotation"], dtype=np.float64)
+        chunk_translations = np.asarray(alignment["chunk_translation"], dtype=np.float64)
 
     pcd_dir = args.output / "pcd"
     pcd_dir.mkdir(parents=True, exist_ok=True)
@@ -110,16 +123,30 @@ def main() -> None:
                 f"got points={len(points)}, poses={len(old_poses)}"
             )
 
-        for local_time, global_time in enumerate(times):
-            for camera in range(len(cameras)):
-                local = local_time * len(cameras) + camera
-                global_index = global_time * len(cameras) + camera
-                points[local] = transform_frame_points(
-                    points[local],
-                    old_poses[local],
-                    refined_poses[global_index],
-                    scale=float(chunk_scales[chunk]),
-                )
+        if args.geometry_mode == "chunk_sim3":
+            points = (
+                float(chunk_scales[chunk])
+                * np.einsum("ij,nhwj->nhwi", chunk_rotations[chunk], points)
+                + chunk_translations[chunk][None, None, None, :]
+            )
+        else:
+            for local_time, global_time in enumerate(times):
+                for camera in range(len(cameras)):
+                    local = local_time * len(cameras) + camera
+                    global_index = global_time * len(cameras) + camera
+                    new_pose = refined_poses[global_index].copy()
+                    if args.geometry_mode == "body_rotation_chunk_center":
+                        new_pose[:3, 3] = (
+                            float(chunk_scales[chunk])
+                            * (chunk_rotations[chunk] @ old_poses[local, :3, 3])
+                            + chunk_translations[chunk]
+                        )
+                    points[local] = transform_frame_points(
+                        points[local],
+                        old_poses[local],
+                        new_pose,
+                        scale=float(chunk_scales[chunk]),
+                    )
 
         conf = np.asarray(data["world_points_conf"])
         valid_conf = conf[np.isfinite(conf) & (conf > 0)]
@@ -143,6 +170,7 @@ def main() -> None:
                 "frames": len(points),
                 "scale": float(chunk_scales[chunk]),
                 "confidence_threshold": threshold,
+                "geometry_mode": args.geometry_mode,
             }
         )
 

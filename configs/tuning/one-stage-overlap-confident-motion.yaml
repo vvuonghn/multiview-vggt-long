@@ -1,0 +1,7 @@
+inherit_from: "configs/tuning/one-stage-overlap-motion.yaml"
+
+Model:
+  rig_aware:
+    # Use the reliable overlap support in the joint point factor.  This is a
+    # data gate only; no pairwise Sim(3) estimate is computed or injected.
+    point_confidence_percentile: 0.60

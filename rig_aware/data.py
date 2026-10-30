@@ -374,7 +374,10 @@ def _build_relative_rig_edges(observations, reference_camera_idx):
     )
 
 
-def _sample_point_edges(chunk_a, chunk_b, local_a, local_b, max_edges, seed):
+def _sample_point_edges(
+    chunk_a, chunk_b, local_a, local_b, max_edges, seed,
+    confidence_percentile=None,
+):
     data_a = chunk_a["data"]
     data_b = chunk_b["data"]
     points_a = data_a["world_points"][local_a]
@@ -385,6 +388,19 @@ def _sample_point_edges(chunk_a, chunk_b, local_a, local_b, max_edges, seed):
     valid = np.isfinite(points_a).all(axis=-1) & np.isfinite(points_b).all(axis=-1)
     valid &= conf_a > 0
     valid &= conf_b > 0
+    if confidence_percentile is not None:
+        percentile = float(confidence_percentile)
+        if percentile <= 1.0:
+            percentile *= 100.0
+        valid_a = conf_a[np.isfinite(conf_a) & (conf_a > 0)]
+        valid_b = conf_b[np.isfinite(conf_b) & (conf_b > 0)]
+        if valid_a.size and valid_b.size:
+            threshold = min(
+                float(np.percentile(valid_a, percentile)),
+                float(np.percentile(valid_b, percentile)),
+            )
+            valid &= conf_a > threshold
+            valid &= conf_b > threshold
     if data_a.get("mask") is not None and data_b.get("mask") is not None:
         mask_a = np.asarray(data_a["mask"])[local_a].squeeze().astype(bool)
         mask_b = np.asarray(data_b["mask"])[local_b].squeeze().astype(bool)
@@ -512,7 +528,19 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
     chunk_count = len(chunks)
     camera_count = len(camera_order)
     time_count = len(time_values)
-    absolute_sim3 = _absolute_sim3_from_sequential(sequential_sim3, chunk_count)
+    use_identity_overlap_init = (
+        cfg.get("optimization_policy") == "overlap_one_stage"
+        and not cfg.get("overlap_use_pairwise_sim3_init", False)
+    )
+    if use_identity_overlap_init:
+        # Retain the identity-start ablation, but allow the selected overlap
+        # policy to use the robust geometric solver strictly as an initializer.
+        absolute_sim3 = [
+            (1.0, np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64))
+            for _ in range(chunk_count)
+        ]
+    else:
+        absolute_sim3 = _absolute_sim3_from_sequential(sequential_sim3, chunk_count)
     log_scale = np.log(np.array([s for s, _, _ in absolute_sim3], dtype=np.float64))
     chunk_rotvec = Rotation.from_matrix(np.stack([r for _, r, _ in absolute_sim3])).as_rotvec()
     chunk_translation = np.stack([t for _, _, t in absolute_sim3], axis=0)
@@ -653,6 +681,7 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
             local_b,
             int(cfg["point_edges_per_pair"]),
             int(cfg["seed"]) + chunk_idx,
+            cfg.get("point_confidence_percentile"),
         )
         if part is not None:
             edge_parts.append(part)

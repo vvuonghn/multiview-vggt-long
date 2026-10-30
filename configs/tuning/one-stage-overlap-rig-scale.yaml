@@ -1,0 +1,8 @@
+inherit_from: "configs/tuning/one-stage-overlap-balanced-robust.yaml"
+
+Model:
+  rig_aware:
+    # A single physical rig baseline provides a shared metric-scale constraint
+    # across windows.  Keep relative rotation disabled in this ablation.
+    lambda_relative_position: 1.0
+    lambda_relative_rotation: 0.0

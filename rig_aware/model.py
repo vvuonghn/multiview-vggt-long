@@ -72,6 +72,43 @@ class RigAwareJointModel(torch.nn.Module):
         )
 
         self._register_data_tensors(data, dtype, device)
+        self._register_overlap_motion_edges(data, device)
+
+    def _register_overlap_motion_edges(self, data, device):
+        """Index reference-camera motion measurements inside each raw chunk."""
+        deltas = sorted(
+            {
+                int(delta)
+                for delta in self.cfg.get("relative_pose_deltas", [1, 5, 10, 20])
+                if int(delta) > 0
+            }
+        )
+        by_chunk = {}
+        for index, (chunk, time, camera) in enumerate(
+            zip(data.obs_chunk, data.obs_time, data.obs_camera)
+        ):
+            if int(camera) == self.ref_camera_idx:
+                by_chunk.setdefault(int(chunk), {})[int(time)] = int(index)
+        edge_chunk, edge_a, edge_b, edge_delta = [], [], [], []
+        for chunk, observations in by_chunk.items():
+            for time, index_a in observations.items():
+                for delta in deltas:
+                    index_b = observations.get(time + delta)
+                    if index_b is None:
+                        continue
+                    edge_chunk.append(chunk)
+                    edge_a.append(index_a)
+                    edge_b.append(index_b)
+                    edge_delta.append(delta)
+        for name, values in (
+            ("overlap_motion_chunk", edge_chunk),
+            ("overlap_motion_obs_a", edge_a),
+            ("overlap_motion_obs_b", edge_b),
+            ("overlap_motion_delta", edge_delta),
+        ):
+            self.register_buffer(
+                name, torch.as_tensor(values, dtype=torch.long, device=device)
+            )
 
     def _register_data_tensors(self, data, dtype, device):
         for name in (
@@ -583,6 +620,345 @@ class RigAwareJointModel(torch.nn.Module):
                 squared, float(self.cfg["sigma_pose_graph_translation"]), weight
             ),
             "visual_translation_rmse": torch.sqrt((squared * weight).sum() / weight.sum().clamp_min(1e-12)),
+        }
+
+    def overlap_window_loss(self, chunk_a, chunk_b, carry=None):
+        """Coupled Sim(3), body-pose and rig loss for one overlap window.
+
+        ``carry`` is a detached separator state produced by the preceding
+        window.  It is deliberately geometric state, rather than an optimizer
+        moment: the previous chunk transform, the global rig calibration, and
+        body poses shared at the boundary.
+        """
+        zero = torch.zeros((), dtype=self.dtype, device=self.device)
+        log_scale, chunk_rotation, chunk_translation = self.sim3()
+        body_rotation, body_center, extrinsic_rotation, extrinsic_translation = self.rig()
+
+        obs_mask = (self.obs_chunk == int(chunk_a)) | (self.obs_chunk == int(chunk_b))
+        obs_chunk = self.obs_chunk[obs_mask]
+        obs_time = self.obs_time[obs_mask]
+        obs_camera = self.obs_camera[obs_mask]
+        cr = chunk_rotation[obs_chunk]
+        predicted_rotation = cr @ self.obs_rotation[obs_mask]
+        predicted_center = (
+            torch.exp(log_scale[obs_chunk])[:, None]
+            * torch.einsum("nij,nj->ni", cr, self.obs_center[obs_mask])
+            + chunk_translation[obs_chunk]
+        )
+        rig_rotation = body_rotation[obs_time] @ extrinsic_rotation[obs_camera]
+        rig_center = body_center[obs_time] + torch.einsum(
+            "nij,nj->ni", body_rotation[obs_time], extrinsic_translation[obs_camera]
+        )
+        position_sq = torch.sum((predicted_center - rig_center) ** 2, dim=-1)
+        rotation_sq = torch.sum(
+            so3_log(rig_rotation.transpose(-1, -2) @ predicted_rotation) ** 2,
+            dim=-1,
+        )
+        rig_position = self.robust_mean(position_sq, float(self.cfg["sigma_position"]))
+        rig_rotation_loss = self.robust_mean(rotation_sq, float(self.cfg["sigma_rotation"]))
+
+        front_mask = obs_camera == self.ref_camera_idx
+        front_position = (
+            self.robust_mean(position_sq[front_mask], float(self.cfg["sigma_front_position"]))
+            if torch.any(front_mask) else zero
+        )
+        front_rotation = (
+            self.robust_mean(rotation_sq[front_mask], float(self.cfg["sigma_front_rotation"]))
+            if torch.any(front_mask) else zero
+        )
+
+        # The extrinsics are one shared variable for the entire sequence.  A
+        # direct relative-rig factor is important in the streaming solver:
+        # without it the first window can choose a biased rig and later
+        # windows only inherit that value through the separator penalty.
+        relative_mask = (
+            (self.rig_rel_chunk == int(chunk_a))
+            | (self.rig_rel_chunk == int(chunk_b))
+        )
+        if torch.any(relative_mask):
+            relative_chunk = self.rig_rel_chunk[relative_mask]
+            relative_camera = self.rig_rel_camera[relative_mask]
+            observed_relative_rotation = (
+                self.rig_rel_ref_rotation[relative_mask].transpose(-1, -2)
+                @ self.rig_rel_cam_rotation[relative_mask]
+            )
+            local_delta = (
+                self.rig_rel_cam_center[relative_mask]
+                - self.rig_rel_ref_center[relative_mask]
+            )
+            observed_relative_translation = (
+                torch.exp(log_scale[relative_chunk])[:, None]
+                * torch.einsum(
+                    "nij,nj->ni",
+                    self.rig_rel_ref_rotation[relative_mask].transpose(-1, -2),
+                    local_delta,
+                )
+            )
+            relative_position_sq = torch.sum(
+                (
+                    observed_relative_translation
+                    - extrinsic_translation[relative_camera]
+                ) ** 2,
+                dim=-1,
+            )
+            relative_rotation_sq = torch.sum(
+                so3_log(
+                    extrinsic_rotation[relative_camera].transpose(-1, -2)
+                    @ observed_relative_rotation
+                ) ** 2,
+                dim=-1,
+            )
+            relative_position = self.robust_mean(
+                relative_position_sq, float(self.cfg["sigma_relative_position"])
+            )
+            relative_rotation = self.robust_mean(
+                relative_rotation_sq, float(self.cfg["sigma_relative_rotation"])
+            )
+            relative_position_rmse = torch.sqrt(
+                relative_position_sq.mean().clamp_min(0.0)
+            )
+            relative_rotation_rmse = torch.sqrt(
+                relative_rotation_sq.mean().clamp_min(0.0)
+            )
+        else:
+            relative_position = zero
+            relative_rotation = zero
+            relative_position_rmse = zero
+            relative_rotation_rmse = zero
+
+        point_mask = (
+            ((self.point_chunk_a == int(chunk_a)) & (self.point_chunk_b == int(chunk_b)))
+            | ((self.point_chunk_a == int(chunk_b)) & (self.point_chunk_b == int(chunk_a)))
+        )
+        if torch.any(point_mask):
+            pa_chunk = self.point_chunk_a[point_mask]
+            pb_chunk = self.point_chunk_b[point_mask]
+            xa = transform_points(
+                self.point_a[point_mask],
+                log_scale[pa_chunk],
+                chunk_rotation[pa_chunk],
+                chunk_translation[pa_chunk],
+            )
+            xb = transform_points(
+                self.point_b[point_mask],
+                log_scale[pb_chunk],
+                chunk_rotation[pb_chunk],
+                chunk_translation[pb_chunk],
+            )
+            point_sq = torch.sum((xa - xb) ** 2, dim=-1)
+            point_weight = self.point_weight[point_mask]
+            point_weight = point_weight / point_weight.mean().clamp_min(1e-12)
+            point = self.robust_mean(
+                point_sq, float(self.cfg["sigma_point"]), weight=point_weight
+            )
+            point_rmse = torch.sqrt(
+                (point_sq * point_weight).sum() / point_weight.sum().clamp_min(1e-12)
+            )
+        else:
+            point = zero
+            point_rmse = zero
+
+        active_time = torch.zeros(
+            body_center.shape[0], dtype=torch.bool, device=self.device
+        )
+        active_time[torch.unique(obs_time)] = True
+        visual_mask = (
+            active_time[self.visual_rotation_time_a]
+            & active_time[self.visual_rotation_time_b]
+        )
+        if torch.any(visual_mask):
+            ra = body_rotation[self.visual_rotation_time_a[visual_mask]]
+            rb = body_rotation[self.visual_rotation_time_b[visual_mask]]
+            visual_residual = so3_log(
+                self.visual_rotation[visual_mask].transpose(-1, -2)
+                @ (ra.transpose(-1, -2) @ rb)
+            )
+            visual_sq = torch.sum(visual_residual ** 2, dim=-1)
+            visual_weight = self.visual_rotation_weight[visual_mask]
+            visual_weight = visual_weight / visual_weight.mean().clamp_min(1e-12)
+            visual_rotation_loss = self.robust_mean(
+                visual_sq,
+                float(self.cfg["sigma_visual_rotation"]),
+                visual_weight,
+            )
+            visual_rmse = torch.sqrt(
+                (visual_sq * visual_weight).sum()
+                / visual_weight.sum().clamp_min(1e-12)
+            )
+        else:
+            visual_rotation_loss = zero
+            visual_rmse = zero
+
+        # Preserve raw within-chunk motion without requiring any global Sim(3)
+        # initialization.  Rotation and translation are expressed in the
+        # reference-camera frame, so the unknown chunk rotation/translation
+        # cancel; metric translation remains coupled to the optimized scale.
+        motion_mask = (
+            (self.overlap_motion_chunk == int(chunk_a))
+            | (self.overlap_motion_chunk == int(chunk_b))
+        )
+        motion_local_translation = zero
+        motion_local_rotation = zero
+        motion_multiscale_translation = zero
+        motion_multiscale_rotation = zero
+        motion_translation_rmse = zero
+        motion_rotation_rmse = zero
+        if torch.any(motion_mask):
+            motion_chunk = self.overlap_motion_chunk[motion_mask]
+            motion_a = self.overlap_motion_obs_a[motion_mask]
+            motion_b = self.overlap_motion_obs_b[motion_mask]
+            motion_delta = self.overlap_motion_delta[motion_mask]
+            time_a = self.obs_time[motion_a]
+            time_b = self.obs_time[motion_b]
+
+            observed_rotation_a = self.obs_rotation[motion_a]
+            observed_relative_rotation = (
+                observed_rotation_a.transpose(-1, -2)
+                @ self.obs_rotation[motion_b]
+            )
+            predicted_relative_rotation = (
+                body_rotation[time_a].transpose(-1, -2)
+                @ body_rotation[time_b]
+            )
+            motion_rotation_residual = so3_log(
+                observed_relative_rotation.transpose(-1, -2)
+                @ predicted_relative_rotation
+            )
+            motion_rotation_sq = torch.sum(motion_rotation_residual ** 2, dim=-1)
+
+            observed_delta = self.obs_center[motion_b] - self.obs_center[motion_a]
+            observed_relative_translation = (
+                torch.exp(log_scale[motion_chunk])[:, None]
+                * torch.einsum(
+                    "nij,nj->ni",
+                    observed_rotation_a.transpose(-1, -2),
+                    observed_delta,
+                )
+            )
+            predicted_delta = body_center[time_b] - body_center[time_a]
+            predicted_relative_translation = torch.einsum(
+                "nij,nj->ni",
+                body_rotation[time_a].transpose(-1, -2),
+                predicted_delta,
+            )
+            motion_translation_sq = torch.sum(
+                (predicted_relative_translation - observed_relative_translation) ** 2,
+                dim=-1,
+            )
+
+            for local, prefix in ((True, "local"), (False, "multiscale")):
+                scale_mask = motion_delta == 1 if local else motion_delta > 1
+                if not torch.any(scale_mask):
+                    continue
+                window_scale = torch.sqrt(motion_delta[scale_mask].to(self.dtype))
+                translation_normalized = motion_translation_sq[scale_mask] / (
+                    window_scale ** 2
+                )
+                rotation_normalized = motion_rotation_sq[scale_mask] / (
+                    window_scale ** 2
+                )
+                translation_loss = self.robust_mean(
+                    translation_normalized,
+                    float(self.cfg["sigma_relative_pose_translation"]),
+                )
+                rotation_loss = self.robust_mean(
+                    rotation_normalized,
+                    float(self.cfg["sigma_relative_pose_rotation"]),
+                )
+                if prefix == "local":
+                    motion_local_translation = translation_loss
+                    motion_local_rotation = rotation_loss
+                else:
+                    motion_multiscale_translation = translation_loss
+                    motion_multiscale_rotation = rotation_loss
+            motion_translation_rmse = torch.sqrt(
+                motion_translation_sq.mean().clamp_min(0.0)
+            )
+            motion_rotation_rmse = torch.sqrt(
+                motion_rotation_sq.mean().clamp_min(0.0)
+            )
+
+        chunk_state = zero
+        rig_state = zero
+        body_state = zero
+        if carry is not None:
+            current_chunk_rotation = chunk_rotation[int(chunk_a)]
+            chunk_rotation_residual = so3_log(
+                carry["chunk_rotation"].transpose(-1, -2) @ current_chunk_rotation
+            )
+            chunk_state = (
+                (log_scale[int(chunk_a)] - carry["chunk_log_scale"]) ** 2
+                + torch.sum(chunk_rotation_residual ** 2)
+                + torch.sum(
+                    (chunk_translation[int(chunk_a)] - carry["chunk_translation"]) ** 2
+                )
+            )
+            rig_rotation_residual = so3_log(
+                carry["extrinsic_rotation"].transpose(-1, -2) @ extrinsic_rotation
+            )
+            rig_state = (
+                torch.sum(rig_rotation_residual ** 2, dim=-1).mean()
+                + torch.sum(
+                    (extrinsic_translation - carry["extrinsic_translation"]) ** 2,
+                    dim=-1,
+                ).mean()
+            )
+            boundary_time = carry["body_time"]
+            if boundary_time.numel() > 0:
+                body_rotation_residual = so3_log(
+                    carry["body_rotation"].transpose(-1, -2)
+                    @ body_rotation[boundary_time]
+                )
+                body_state = (
+                    torch.sum(body_rotation_residual ** 2, dim=-1).mean()
+                    + torch.sum(
+                        (body_center[boundary_time] - carry["body_center"]) ** 2,
+                        dim=-1,
+                    ).mean()
+                )
+
+        total = (
+            float(self.cfg["lambda_rig_position"]) * rig_position
+            + float(self.cfg["lambda_rig_rotation"]) * rig_rotation_loss
+            + float(self.cfg["lambda_front_position"]) * front_position
+            + float(self.cfg["lambda_front_rotation"]) * front_rotation
+            + float(self.cfg["lambda_relative_position"]) * relative_position
+            + float(self.cfg["lambda_relative_rotation"]) * relative_rotation
+            + float(self.cfg["lambda_point"]) * point
+            + float(self.cfg["lambda_visual_rotation"]) * visual_rotation_loss
+            + float(self.cfg.get("lambda_relative_pose_local", 0.0))
+            * (motion_local_translation + motion_local_rotation)
+            + float(self.cfg.get("lambda_relative_pose_multiscale", 0.0))
+            * (motion_multiscale_translation + motion_multiscale_rotation)
+            + float(self.cfg.get("lambda_overlap_chunk_state", 10.0)) * chunk_state
+            + float(self.cfg.get("lambda_overlap_rig_state", 5.0)) * rig_state
+            + float(self.cfg.get("lambda_overlap_body_state", 2.0)) * body_state
+        )
+        return {
+            "total": total,
+            "rig_position": rig_position,
+            "rig_rotation": rig_rotation_loss,
+            "front_position": front_position,
+            "front_rotation": front_rotation,
+            "rig_relative_position": relative_position,
+            "rig_relative_rotation": relative_rotation,
+            "point": point,
+            "visual_rotation": visual_rotation_loss,
+            "overlap_motion_local_translation": motion_local_translation,
+            "overlap_motion_local_rotation": motion_local_rotation,
+            "overlap_motion_multiscale_translation": motion_multiscale_translation,
+            "overlap_motion_multiscale_rotation": motion_multiscale_rotation,
+            "chunk_state": chunk_state,
+            "rig_state": rig_state,
+            "body_state": body_state,
+            "rig_position_rmse": torch.sqrt(position_sq.mean().clamp_min(0.0)),
+            "rig_rotation_rmse": torch.sqrt(rotation_sq.mean().clamp_min(0.0)),
+            "rig_relative_position_rmse": relative_position_rmse,
+            "rig_relative_rotation_rmse": relative_rotation_rmse,
+            "point_rmse": point_rmse,
+            "visual_rotation_rmse": visual_rmse,
+            "overlap_motion_translation_rmse": motion_translation_rmse,
+            "overlap_motion_rotation_rmse": motion_rotation_rmse,
         }
 
     def prior_loss(self):

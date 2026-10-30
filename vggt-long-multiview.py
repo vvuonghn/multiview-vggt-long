@@ -1091,9 +1091,25 @@ class VGGT_Long:
         del self.model # Save GPU Memory
         torch.cuda.empty_cache()
 
+        one_stage_overlap = (
+            self.config.get("Model", {}).get("rig_aware", {}).get("optimization_policy")
+            == "overlap_one_stage"
+        )
+        if one_stage_overlap:
+            print(
+                "[RigAware one-stage] Skipping pairwise Sim(3) estimation; "
+                "adjacent chunks will be coupled directly by overlap factors."
+            )
+
         # import pdb; pdb.set_trace()
         print("Aligning all the chunks...")
         for chunk_idx in range(len(self.chunk_indices)-1):
+
+            if one_stage_overlap:
+                self.sim3_list.append(
+                    (1.0, np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64))
+                )
+                continue
 
             print(f"Aligning {chunk_idx} and {chunk_idx+1} (Total {len(self.chunk_indices)-1})")
             chunk_data1 = np.load(os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx}.npy"), allow_pickle=True).item()
@@ -1176,7 +1192,7 @@ class VGGT_Long:
             self.sim3_list.append((s, R, t))
 
 
-        if self.loop_enable:
+        if self.loop_enable and not one_stage_overlap:
             for item in self.loop_predict_list:
                 chunk_idx_a = item[0][0]
                 chunk_idx_b = item[0][2]
@@ -1308,7 +1324,7 @@ class VGGT_Long:
                 self.loop_sim3_list.append((chunk_idx_a, chunk_idx_b, (s_ab, R_ab, t_ab)))
 
 
-        if self.loop_enable:
+        if self.loop_enable and not one_stage_overlap:
             input_abs_poses = self.loop_optimizer.sequential_to_absolute_poses(self.sim3_list)
             self.sim3_list = self.loop_optimizer.optimize(self.sim3_list, self.loop_sim3_list)
             optimized_abs_poses = self.loop_optimizer.sequential_to_absolute_poses(self.sim3_list)
@@ -1337,7 +1353,7 @@ class VGGT_Long:
             save_path = os.path.join(self.output_dir, 'sim3_opt_result.png')
             plt.savefig(save_path, dpi=300, bbox_inches='tight')
             plt.close()
-        if self.loop_enable and bool(
+        if self.loop_enable and not one_stage_overlap and bool(
             self.config.get("Model", {}).get("rig_aware", {}).get("enable", False)
         ):
             print(
@@ -1378,7 +1394,12 @@ class VGGT_Long:
             aligned_path = os.path.join(self.result_aligned_dir, f"chunk_{chunk_idx + 1}.npy")
             np.save(aligned_path, chunk_data)
 
-        all_poses, all_intrinsics, traj_camera = self.build_aligned_camera_poses()
+        if rig_aware_result is not None:
+            all_poses, all_intrinsics, traj_camera = self.build_rig_aware_camera_poses(
+                rig_aware_result
+            )
+        else:
+            all_poses, all_intrinsics, traj_camera = self.build_aligned_camera_poses()
         self.save_aligned_pointclouds()
         self.save_camera_poses(all_poses, all_intrinsics, traj_camera)
         
@@ -1448,6 +1469,57 @@ class VGGT_Long:
                 f"{self.active_camera_order}"
             )
 
+        return all_poses, all_intrinsics, traj_camera
+
+    def build_rig_aware_camera_poses(self, rig_aware_result):
+        """Materialize the optimized shared body trajectory and rig."""
+        data = rig_aware_result["data"]
+        export = rig_aware_result["export"]
+        time_to_idx = {
+            value.item() if hasattr(value, "item") else value: idx
+            for idx, value in enumerate(data.time_values)
+        }
+        camera_to_idx = {
+            _camera_key(camera): idx for idx, camera in enumerate(data.camera_order)
+        }
+        body_rotation = np.asarray(export["body_rotation"])
+        body_center = np.asarray(export["body_center"])
+        extrinsic_rotation = np.asarray(export["extrinsic_rotation"])
+        extrinsic_translation = np.asarray(export["extrinsic_translation"])
+        optimized_intrinsics = np.asarray(export["intrinsics"])
+
+        all_poses = [None] * len(self.img_list)
+        all_intrinsics = [None] * len(self.img_list)
+        for global_idx, meta in enumerate(self.img_meta):
+            time_idx = time_to_idx.get(meta["time_idx"])
+            camera_idx = camera_to_idx.get(_camera_key(meta["camera"]))
+            if time_idx is None or camera_idx is None:
+                raise ValueError(
+                    f"[RigAware] cannot map frame {global_idx}: "
+                    f"time={meta['time_idx']!r}, camera={meta['camera']!r}"
+                )
+            rb = body_rotation[time_idx]
+            pose = np.eye(4, dtype=np.float64)
+            pose[:3, :3] = rb @ extrinsic_rotation[camera_idx]
+            pose[:3, 3] = (
+                body_center[time_idx] + rb @ extrinsic_translation[camera_idx]
+            )
+            all_poses[global_idx] = pose
+
+            log_fx, log_fy, cx, cy = optimized_intrinsics[camera_idx]
+            intrinsic = np.eye(3, dtype=np.float64)
+            intrinsic[0, 0] = np.exp(log_fx)
+            intrinsic[1, 1] = np.exp(log_fy)
+            intrinsic[0, 2] = cx
+            intrinsic[1, 2] = cy
+            all_intrinsics[global_idx] = intrinsic
+
+        traj_camera = self._resolve_active_camera(self.traj_camera)
+        if traj_camera is None:
+            raise ValueError(
+                f"[MULTIVIEW ERROR] trajectory camera '{self.traj_camera}' was not found in "
+                f"{self.active_camera_order}"
+            )
         return all_poses, all_intrinsics, traj_camera
 
     def materialize_alignment_variant(self, variant_name, sim3_transforms):

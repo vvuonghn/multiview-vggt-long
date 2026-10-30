@@ -1,0 +1,12 @@
+inherit_from: "configs/tuning/one-stage-overlap-point-10.yaml"
+
+Model:
+  rig_aware:
+    # The fixed-lag separator already enforces one persistent rig.  Keep this
+    # ablation focused on raw within-chunk motion preservation.
+    lambda_relative_position: 0.0
+    lambda_relative_rotation: 0.0
+    lambda_overlap_replay: 0.0
+    lambda_relative_pose_local: 0.10
+    lambda_relative_pose_multiscale: 0.05
+    relative_pose_deltas: [1, 5, 10, 20]
