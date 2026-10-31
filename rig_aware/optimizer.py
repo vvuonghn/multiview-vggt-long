@@ -103,7 +103,8 @@ def _write_outputs(output_dir, data, export, history, diagnostics):
     with open(os.path.join(out_dir, "chunk_sim3.txt"), "w") as f:
         for idx, (scale, rotation, translation) in enumerate(zip(scales, rotations, translations)):
             vals = [scale] + rotation.reshape(-1).tolist() + translation.reshape(-1).tolist()
-            f.write(str(idx) + " " + " ".join(str(float(v)) for v in vals) + "\n")
+            f.write(str(idx) + " " + " ".join(str(float(v)) for v in vals) + "
+")
 
     with open(os.path.join(out_dir, "loss_history.json"), "w") as f:
         json.dump(history, f, indent=2)
@@ -117,7 +118,9 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
     if not cfg.get("enable", False):
         return None
 
-    if cfg.get("single_stage", False) and sequential_sim3 is not None:\n        raise ValueError("Single-stage mode must use raw chunks, not sequential Sim(3) results")\n    data = build_rig_aware_data(runner, sequential_sim3, cfg)
+    if cfg.get("single_stage", False) and sequential_sim3 is not None:
+        raise ValueError("Single-stage mode must use raw chunks, not sequential Sim(3) results")
+    data = build_rig_aware_data(runner, sequential_sim3, cfg)
     device = _select_device(cfg)
     model = RigAwareJointModel(data, cfg, device=device).to(device)
     history = []
