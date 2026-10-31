@@ -1,0 +1,23 @@
+inherit_from: "configs/joint-visual-multiscale-nuscenes-tuned.yaml"
+
+# Same experimental solver as Waymo, with six-camera NuScenes settings.
+Model:
+  loop_enable: false
+  delete_temp_files: false
+  rig_aware:
+    enable: true
+    single_stage: true
+    single_stage_seed_points: 4096
+    staged_optimization: false
+    optimization_policy: default
+    restore_phase_best: false
+    optimize_chunk_scale: true
+    optimize_extrinsic: true
+    freeze_extrinsics_in_joint: false
+    optimize_intrinsic: false
+    max_iterations: 600
+    learning_rate: 0.003
+    lambda_chunk_prior: 0.0
+    lambda_scale_smoothness: 0.0
+    lambda_extrinsic_prior: 0.05
+    lambda_extrinsic_rotation_prior: 0.05
