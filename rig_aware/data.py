@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from loop_utils.sim3utils import accumulate_sim3_transforms
+from loop_utils.sim3utils import accumulate_sim3_transforms, estimate_sim3
 
 
 @dataclass
@@ -356,6 +356,36 @@ def _sample_reprojection_points(chunks, img_meta, camera_to_idx, time_to_idx, ma
     )
 
 
+
+def _single_stage_initial_sim3(runner, chunks, cfg):
+    """Closed-form seeds only: no sequential alignment or separate pose-graph solver.
+
+    Overlapping raw pointmaps establish an initial common gauge. All chunk
+    Sim(3) parameters remain free in the subsequent *single* joint optimizer.
+    """
+    transforms = []
+    for idx in range(len(chunks) - 1):
+        local_a, local_b = runner._overlap_local_indices(idx)
+        part = _sample_point_edges(
+            chunks[idx], chunks[idx + 1], local_a, local_b,
+            int(cfg.get("single_stage_seed_points", 4096)),
+            int(cfg.get("seed", 42)) + idx,
+        )
+        if part is None or len(part[2]) < 3:
+            raise ValueError(
+                f"Single-stage initialization needs >=3 valid overlap point "
+                f"pairs between chunks {idx} and {idx + 1}."
+            )
+        src, dst = part[3], part[2]  # next chunk -> previous chunk
+        if np.linalg.matrix_rank(src - src.mean(axis=0)) < 2:
+            raise ValueError(f"Degenerate overlap geometry for chunks {idx}, {idx + 1}")
+        s, r, t = estimate_sim3(src, dst)
+        if not (np.isfinite(s) and s > 0 and np.isfinite(r).all() and np.isfinite(t).all()):
+            raise ValueError(f"Invalid Sim(3) seed between chunks {idx} and {idx + 1}")
+        transforms.append((s, r, t))
+    return _absolute_sim3_from_sequential(transforms, len(chunks))
+
+
 def build_rig_aware_data(runner, sequential_sim3, cfg):
     if not getattr(runner, "is_multiview", False):
         raise ValueError("rig-aware alignment requires multiview input metadata")
@@ -396,7 +426,11 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
     chunk_count = len(chunks)
     camera_count = len(camera_order)
     time_count = len(time_values)
-    absolute_sim3 = _absolute_sim3_from_sequential(sequential_sim3, chunk_count)
+    absolute_sim3 = (
+        _single_stage_initial_sim3(runner, chunks, cfg)
+        if cfg.get("single_stage", False)
+        else _absolute_sim3_from_sequential(sequential_sim3, chunk_count)
+    )
     log_scale = np.log(np.array([s for s, _, _ in absolute_sim3], dtype=np.float64))
     chunk_rotvec = Rotation.from_matrix(np.stack([r for _, r, _ in absolute_sim3])).as_rotvec()
     chunk_translation = np.stack([t for _, _, t in absolute_sim3], axis=0)
