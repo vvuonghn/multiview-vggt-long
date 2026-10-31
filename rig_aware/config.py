@@ -2,7 +2,7 @@ from copy import deepcopy
 
 
 DEFAULT_RIG_AWARE_CONFIG = {
-    "enable": False,
+    "enable": False,\n    "single_stage": False,\n    "single_stage_seed_points": 4096,
     "reference_camera": None,
     "max_iterations": 300,
     "learning_rate": 0.03,
