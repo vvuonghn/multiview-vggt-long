@@ -1092,6 +1092,42 @@ class VGGT_Long:
         torch.cuda.empty_cache()
 
         # import pdb; pdb.set_trace()
+        if self.config.get("Model", {}).get("rig_aware", {}).get("single_stage", False):
+            # Keep raw chunk predictions untouched until the joint optimizer.
+            # No weighted_align_point_maps, no sequential Sim(3) optimization.
+            if not self.config["Model"]["rig_aware"].get("enable", False):
+                raise ValueError("single_stage requires rig_aware.enable: true")
+            if self.loop_enable:
+                raise ValueError(
+                    "single_stage currently requires Model.loop_enable: false; "
+                    "the legacy loop Sim(3) estimator is a separate optimization."
+                )
+            result = optimize_rig_aware_from_runner(self, None)
+            if result is None:
+                raise RuntimeError("Single-stage joint optimization did not run")
+            absolute = result["absolute_sim3"]
+            self.sim3_list = absolute[1:]
+            print("[SingleStage] Applying jointly optimized Sim(3) to raw chunks")
+            for chunk_idx in range(len(self.chunk_indices)):
+                chunk_data = np.load(
+                    os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx}.npy"),
+                    allow_pickle=True,
+                ).item()
+                if chunk_idx:
+                    s, R, t = absolute[chunk_idx]
+                    chunk_data["world_points"] = apply_sim3_direct(
+                        chunk_data["world_points"], s, R, t
+                    )
+                np.save(
+                    os.path.join(self.result_aligned_dir, f"chunk_{chunk_idx}.npy"),
+                    chunk_data,
+                )
+            all_poses, all_intrinsics, traj_camera = self.build_aligned_camera_poses()
+            self.save_aligned_pointclouds()
+            self.save_camera_poses(all_poses, all_intrinsics, traj_camera)
+            print("[SingleStage] Done.")
+            return
+
         print("Aligning all the chunks...")
         for chunk_idx in range(len(self.chunk_indices)-1):
 
