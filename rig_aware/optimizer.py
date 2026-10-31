@@ -117,7 +117,7 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
     if not cfg.get("enable", False):
         return None
 
-    data = build_rig_aware_data(runner, sequential_sim3, cfg)
+    if cfg.get("single_stage", False) and sequential_sim3 is not None:\n        raise ValueError("Single-stage mode must use raw chunks, not sequential Sim(3) results")\n    data = build_rig_aware_data(runner, sequential_sim3, cfg)
     device = _select_device(cfg)
     model = RigAwareJointModel(data, cfg, device=device).to(device)
     history = []
