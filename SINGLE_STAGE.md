@@ -22,7 +22,7 @@ objective. The old baseline remains available on `final`.
 ```bash
 git fetch origin
 git switch experiment/single-stage-sim3-rig
-python -m unittest tests.test_single_stage_seed
+python -m unittest discover -s tests -p 'test_single_stage_seed.py'
 
 CONFIG=configs/single-stage-waymo.yaml \
   bash run_single.sh waymo 3461811179177118163 VGGT
