@@ -1,0 +1,7 @@
+inherit_from: "configs/tuning/one-stage-unisim-waymo-cpu.yaml"
+
+# Diagnostic ablation: keep the UniSim view/submap pose tie but disable the
+# depth-ratio scale anchor to test whether monocular overlap depths bias scale.
+Model:
+  rig_aware:
+    lambda_overlap_scale_anchor: 0.0

@@ -1,0 +1,8 @@
+inherit_from: "configs/tuning/one-stage-overlap-final-cpu.yaml"
+
+# Keep body centers coupled to the optimized reference-camera observations.
+# Rotation remains governed independently by the visual SO(3) factors.
+Model:
+  rig_aware:
+    lambda_front_position: 10.0
+    sigma_front_position: 0.25

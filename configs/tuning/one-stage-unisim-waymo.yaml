@@ -1,0 +1,15 @@
+inherit_from: "configs/one-stage-overlap-final.yaml"
+
+# UniSim-style ablation: pairwise Sim(3) supplies only x0/measurements.  Chunk
+# Sim(3), timestamp body poses and the shared camera rig are then optimized by
+# one common overlap objective; there is no exported intermediate alignment.
+Model:
+  rig_aware:
+    overlap_use_pairwise_sim3_init: true
+    lambda_pairwise_sim3: 0.0
+    # UniSim gives scale anchors more authority than direct submap ties.
+    lambda_overlap_pose_tie: 0.25
+    lambda_overlap_scale_anchor: 2.0
+    sigma_overlap_tie_translation: 0.25
+    sigma_overlap_tie_rotation: 0.025
+    sigma_overlap_scale_anchor: 0.05

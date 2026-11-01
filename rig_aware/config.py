@@ -33,6 +33,13 @@ DEFAULT_RIG_AWARE_CONFIG = {
     "lambda_relative_position": 1.0,
     "lambda_relative_rotation": 1.0,
     "lambda_point": 1.0,
+    # UniSim-style factors.  The pose tie keeps duplicate local camera poses
+    # consistent across a chunk overlap, while the scale anchor uses the
+    # median ratio of camera-frame depths at matching pixels.  Both remain in
+    # the same objective as the body/rig bridge.
+    "lambda_overlap_pose_tie": 0.0,
+    "lambda_overlap_scale_anchor": 0.0,
+    "lambda_pairwise_sim3": 0.0,
     "lambda_reproj": 0.0,
     "lambda_loop": 2.0,
     "lambda_chunk_prior": 0.1,
@@ -58,6 +65,12 @@ DEFAULT_RIG_AWARE_CONFIG = {
     "sigma_relative_position": 0.25,
     "sigma_relative_rotation": 0.05,
     "sigma_point": 1.0,
+    "sigma_overlap_tie_translation": 0.25,
+    "sigma_overlap_tie_rotation": 0.025,
+    "sigma_overlap_scale_anchor": 0.05,
+    "sigma_pairwise_translation": 0.25,
+    "sigma_pairwise_rotation": 0.025,
+    "sigma_pairwise_scale": 0.05,
     "sigma_pixel": 4.0,
     "sigma_loop_translation": 1.0,
     "sigma_loop_rotation": 0.05,
@@ -111,6 +124,11 @@ DEFAULT_RIG_AWARE_CONFIG = {
     "overlap_full_iterations": 120,
     "overlap_full_learning_rate": 0.0025,
     "overlap_full_early_stop_patience": 40,
+    # With an identity reference-camera extrinsic, body center and transformed
+    # reference-camera center are the same physical variable. Optionally solve
+    # that block exactly after each joint update instead of relying on a soft
+    # penalty between two redundant parameterizations.
+    "overlap_project_body_centers": False,
     # Optional RRE-first polish after the regular global joint solve.  Chunk
     # and body rotations remain coupled by the same rig/visual factors while
     # translation, scale and the shared rig are held at the selected joint

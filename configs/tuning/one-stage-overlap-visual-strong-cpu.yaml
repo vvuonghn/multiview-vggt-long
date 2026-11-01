@@ -1,0 +1,8 @@
+inherit_from: "configs/tuning/one-stage-overlap-final-cpu.yaml"
+
+# RRE-focused one-stage ablation. Visual SO(3) factors remain part of the same
+# coupled overlap objective; no post-optimization stage is introduced.
+Model:
+  rig_aware:
+    lambda_visual_rotation: 8.0
+    sigma_visual_rotation: 0.010

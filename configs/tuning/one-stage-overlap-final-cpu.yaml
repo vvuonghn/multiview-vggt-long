@@ -1,0 +1,7 @@
+inherit_from: "configs/tuning/one-stage-overlap-sim3-factor.yaml"
+
+# CPU-only replay helper. The estimator and objective are identical to the
+# final one-stage config; only the execution device differs.
+Model:
+  rig_aware:
+    device: "cpu"

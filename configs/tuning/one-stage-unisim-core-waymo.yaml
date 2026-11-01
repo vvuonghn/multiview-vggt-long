@@ -1,0 +1,13 @@
+inherit_from: "configs/one-stage-overlap-final.yaml"
+
+# Selected UniSim transfer for outdoor multi-camera data.  Pairwise Sim(3)
+# provides x0 only; chunk Sim(3), body poses and the shared rig are optimized
+# in one graph.  Direct overlap tie/depth-scale factors are disabled because
+# frozen Waymo ablations showed correlated VGGT overlap evidence causes ATE
+# drift; bridge, dense overlap and temporal factors remain active.
+Model:
+  rig_aware:
+    overlap_use_pairwise_sim3_init: true
+    lambda_pairwise_sim3: 0.0
+    lambda_overlap_pose_tie: 0.0
+    lambda_overlap_scale_anchor: 0.0

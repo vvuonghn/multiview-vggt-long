@@ -163,6 +163,13 @@ CONFIG=configs/tuning/joint-visual-waymo-pose-refusion.yaml \
 bash run_single.sh waymo 4058410353286511411 VGGT
 ```
 
+Waymo/VGGT defaults to `configs/one-stage-overlap-final.yaml`, which directly
+optimizes chunk Sim(3), body poses, and the shared rig from overlap factors.
+The rejected robust pairwise-Sim(3)-factor ablation is retained at
+`configs/tuning/one-stage-overlap-sim3-factor.yaml`. Runs produce only the final
+`eval_metrics.json`; set `EVAL_SIM3_BASELINE=1` only for legacy staged configs
+when a separate diagnostic Sim(3) evaluation is explicitly wanted.
+
 A completed run contains:
 
 ```text
@@ -242,6 +249,11 @@ POSE_OUTPUT_ROOT=/results/camera-poses
 
 The runner retains reconstruction, evaluation, and visualization artifacts.
 It does not delete incomplete runs.
+
+For metrics-only benchmarks, set `JSON_ONLY=1`. After successful evaluation,
+each scene directory is pruned to `eval_metrics.json` and, when available,
+`sim3_eval_metrics.json`. Completed JSON-only scenes are safely reused when the
+runner is resumed.
 
 ## Standalone evaluation
 

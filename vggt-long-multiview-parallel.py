@@ -1393,21 +1393,28 @@ class VGGT_Long:
         del self.model # Save GPU Memory
         torch.cuda.empty_cache()
 
-        one_stage_overlap = (
-            self.config.get("Model", {}).get("rig_aware", {}).get("optimization_policy")
-            == "overlap_one_stage"
+        rig_cfg = self.config.get("Model", {}).get("rig_aware", {})
+        one_stage_overlap = rig_cfg.get("optimization_policy") == "overlap_one_stage"
+        use_pairwise_measurements = one_stage_overlap and (
+            float(rig_cfg.get("lambda_pairwise_sim3", 0.0)) > 0.0
+            or bool(rig_cfg.get("overlap_use_pairwise_sim3_init", False))
         )
-        if one_stage_overlap:
+        if use_pairwise_measurements:
             print(
-                "[RigAware one-stage] Skipping pairwise Sim(3) estimation; "
-                "adjacent chunks will be coupled directly by overlap factors."
+                "[RigAware one-stage] Extracting robust pairwise Sim(3) "
+                "measurements for the coupled Sim(3)-body-rig objective."
+            )
+        elif one_stage_overlap:
+            print(
+                "[RigAware one-stage] Using direct overlap/rig factors without "
+                "a separate pairwise Sim(3) measurement."
             )
 
         # import pdb; pdb.set_trace()
         print("Aligning all the chunks...")
         for chunk_idx in range(len(self.chunk_indices)-1):
 
-            if one_stage_overlap:
+            if one_stage_overlap and not use_pairwise_measurements:
                 self.sim3_list.append(
                     (1.0, np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64))
                 )
@@ -1678,10 +1685,14 @@ class VGGT_Long:
         else:
             self.sim3_list = accumulate_sim3_transforms(self.sim3_list)
 
-        self.materialize_alignment_variant(
-            os.path.join("_alignment_variants", "sim3"),
-            sim3_only_transforms,
-        )
+        # A one-stage solve has no independent Sim(3) result: Sim(3), body
+        # poses and rig extrinsics are variables of the same objective. Do not
+        # export an identity/pre-joint snapshot that looks like another stage.
+        if not one_stage_overlap:
+            self.materialize_alignment_variant(
+                os.path.join("_alignment_variants", "sim3"),
+                sim3_only_transforms,
+            )
 
         chunk_data_first = np.load(os.path.join(self.result_unaligned_dir, "chunk_0.npy"),
                                       allow_pickle=True).item()

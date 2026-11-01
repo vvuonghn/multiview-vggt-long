@@ -1,0 +1,7 @@
+inherit_from: "configs/tuning/one-stage-unisim-waymo.yaml"
+
+# Reproducibility helper for hosts without a visible CUDA device.  It changes
+# only the execution device, not the estimator or objective.
+Model:
+  rig_aware:
+    device: "cpu"

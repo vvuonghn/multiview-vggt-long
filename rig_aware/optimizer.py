@@ -342,6 +342,8 @@ def _optimize_all_overlap_windows(model, cfg, history, global_iteration):
         losses["total"].backward()
         torch.nn.utils.clip_grad_norm_(trainable, max_norm=10.0)
         optimizer.step()
+        if cfg.get("overlap_project_body_centers", False):
+            model.project_body_centers_from_front()
 
         with torch.no_grad():
             evaluated = _all_overlap_window_losses(model)
@@ -375,6 +377,7 @@ def _optimize_all_overlap_windows(model, cfg, history, global_iteration):
                 f"rig_p={row['rig_position_rmse']:.6g} "
                 f"rig_r={row['rig_rotation_rmse']:.6g} "
                 f"point={row['point_rmse']:.6g} "
+                f"pair_t={row.get('pairwise_translation_rmse', 0.0):.6g} "
                 f"visual_r={row['visual_rotation_rmse']:.6g}"
             )
         iterations_run = full_iteration + 1
@@ -455,6 +458,8 @@ def _optimize_overlap_one_stage(model, data, cfg, output_dir):
             objective.backward()
             torch.nn.utils.clip_grad_norm_(trainable, max_norm=10.0)
             optimizer.step()
+            if cfg.get("overlap_project_body_centers", False):
+                model.project_body_centers_from_front(chunk_a, chunk_b)
 
             row = {
                 key: float(value.detach().cpu())
@@ -488,6 +493,7 @@ def _optimize_overlap_one_stage(model, data, cfg, output_dir):
                     f"rig_p={row['rig_position_rmse']:.6g} "
                     f"rig_r={row['rig_rotation_rmse']:.6g} "
                     f"point={row['point_rmse']:.6g} "
+                    f"pair_t={row.get('pairwise_translation_rmse', 0.0):.6g} "
                     f"visual_r={row['visual_rotation_rmse']:.6g}"
                 )
             global_iteration += 1
@@ -535,6 +541,9 @@ def _optimize_overlap_one_stage(model, data, cfg, output_dir):
         "hidden_states": hidden_states,
         "num_camera_pose_observations": int(len(data.obs_chunk)),
         "num_pairwise_point_edges": int(len(data.point_chunk_a)),
+        "num_pairwise_sim3_factors": int(len(data.pairwise_chunk_a)),
+        "num_overlap_pose_ties": int(model.overlap_tie_obs_a.numel()),
+        "num_overlap_scale_anchors": int(model.scale_anchor_chunk_a.numel()),
         "num_visual_rotation_constraints": int(len(data.visual_rotation_time_a)),
         "camera_order": data.camera_order,
         "reference_camera": data.reference_camera,
@@ -873,6 +882,7 @@ def optimize_rig_aware_from_runner(runner, sequential_sim3):
         "num_camera_pose_observations": int(len(data.obs_chunk)),
         "num_relative_rig_constraints": int(len(data.rig_rel_chunk)),
         "num_pairwise_point_edges": int(len(data.point_chunk_a)),
+        "num_pairwise_sim3_factors": int(len(data.pairwise_chunk_a)),
         "num_reprojection_observations": int(len(data.reproj_chunk)),
         "num_loop_constraints": int(len(data.loop_chunk_a)),
         "num_pose_graph_constraints": int(len(data.pose_graph_time_a)),

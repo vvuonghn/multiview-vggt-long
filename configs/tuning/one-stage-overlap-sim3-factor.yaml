@@ -1,0 +1,10 @@
+inherit_from: "configs/one-stage-overlap-final.yaml"
+
+# Rejected Waymo ablation retained for reproducibility. Robust pairwise Sim(3)
+# is a factor in the joint objective, not an initialization or exported stage.
+Model:
+  rig_aware:
+    lambda_pairwise_sim3: 1.0
+    sigma_pairwise_translation: 0.25
+    sigma_pairwise_rotation: 0.025
+    sigma_pairwise_scale: 0.05

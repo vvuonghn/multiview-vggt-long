@@ -1,7 +1,8 @@
 inherit_from: "configs/one-stage-overlap.yaml"
 
-# Robust adjacent Sim(3) supplies only x0. The window and global objectives
-# remain free to jointly update every chunk Sim(3), body pose and shared rig.
+# Sim(3) is not solved by a separate alignment stage. Each overlap window
+# jointly updates chunk Sim(3), body poses and the single shared rig; the
+# detached boundary state supplies x0 for the next window.
 Model:
   Pointcloud_Save:
     conf_threshold_coef: 0.40

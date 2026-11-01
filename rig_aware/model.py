@@ -73,6 +73,29 @@ class RigAwareJointModel(torch.nn.Module):
 
         self._register_data_tensors(data, dtype, device)
         self._register_overlap_motion_edges(data, device)
+        self._register_overlap_pose_ties(data, device)
+
+    def _register_overlap_pose_ties(self, data, device):
+        """Match duplicate timestamp/camera observations in adjacent chunks."""
+        by_key = {}
+        for index, (chunk, time, camera) in enumerate(
+            zip(data.obs_chunk, data.obs_time, data.obs_camera)
+        ):
+            by_key[(int(chunk), int(time), int(camera))] = int(index)
+        obs_a, obs_b = [], []
+        for (chunk, time, camera), index_a in by_key.items():
+            index_b = by_key.get((chunk + 1, time, camera))
+            if index_b is not None:
+                obs_a.append(index_a)
+                obs_b.append(index_b)
+        self.register_buffer(
+            "overlap_tie_obs_a",
+            torch.as_tensor(obs_a, dtype=torch.long, device=device),
+        )
+        self.register_buffer(
+            "overlap_tie_obs_b",
+            torch.as_tensor(obs_b, dtype=torch.long, device=device),
+        )
 
     def _register_overlap_motion_edges(self, data, device):
         """Index reference-camera motion measurements inside each raw chunk."""
@@ -119,6 +142,10 @@ class RigAwareJointModel(torch.nn.Module):
             "rig_rel_camera",
             "point_chunk_a",
             "point_chunk_b",
+            "scale_anchor_chunk_a",
+            "scale_anchor_chunk_b",
+            "pairwise_chunk_a",
+            "pairwise_chunk_b",
             "reproj_chunk",
             "reproj_time",
             "reproj_camera",
@@ -143,6 +170,11 @@ class RigAwareJointModel(torch.nn.Module):
             "point_a",
             "point_b",
             "point_weight",
+            "scale_anchor_log_ratio",
+            "scale_anchor_weight",
+            "pairwise_log_scale",
+            "pairwise_rotation",
+            "pairwise_translation",
             "reproj_point",
             "reproj_pixel",
             "loop_log_scale",
@@ -187,6 +219,31 @@ class RigAwareJointModel(torch.nn.Module):
 
     def intrinsics(self):
         return torch.stack((self.log_fx, self.log_fy, self.cx, self.cy), dim=-1)
+
+    @torch.no_grad()
+    def project_body_centers_from_front(self, chunk_a=None, chunk_b=None):
+        """Solve the reference-camera body-center block by robust consensus."""
+        log_scale, chunk_rotation, chunk_translation = self.sim3()
+        mask = self.obs_camera == self.ref_camera_idx
+        if chunk_a is not None:
+            mask &= (self.obs_chunk == int(chunk_a)) | (self.obs_chunk == int(chunk_b))
+        indices = torch.nonzero(mask, as_tuple=False).flatten()
+        if indices.numel() == 0:
+            return
+        chunks = self.obs_chunk[indices]
+        centers = (
+            torch.exp(log_scale[chunks])[:, None]
+            * torch.einsum(
+                "nij,nj->ni", chunk_rotation[chunks], self.obs_center[indices]
+            )
+            + chunk_translation[chunks]
+        )
+        times = self.obs_time[indices]
+        for time in torch.unique(times):
+            values = centers[times == time]
+            # The component-wise median is robust to a bad overlap-side
+            # observation and is exact when only one chunk owns the timestamp.
+            self.body_center[int(time)].copy_(values.median(dim=0).values)
 
     def robust_mean(self, squared_norm, sigma, weight=None):
         normalized = squared_norm / (sigma * sigma)
@@ -758,6 +815,144 @@ class RigAwareJointModel(torch.nn.Module):
             point = zero
             point_rmse = zero
 
+        # UniSim view-to-submap tie: the same camera view predicted in both
+        # chunks must map to one global pose.  Unlike dense point matching this
+        # directly constrains the pose blocks that are also connected to body
+        # pose and the shared rig by the bridge factors above.
+        tie_mask = (
+            (self.obs_chunk[self.overlap_tie_obs_a] == int(chunk_a))
+            & (self.obs_chunk[self.overlap_tie_obs_b] == int(chunk_b))
+        )
+        if torch.any(tie_mask):
+            tie_a = self.overlap_tie_obs_a[tie_mask]
+            tie_b = self.overlap_tie_obs_b[tie_mask]
+            tie_chunk_a = self.obs_chunk[tie_a]
+            tie_chunk_b = self.obs_chunk[tie_b]
+            tie_rotation_a = chunk_rotation[tie_chunk_a] @ self.obs_rotation[tie_a]
+            tie_rotation_b = chunk_rotation[tie_chunk_b] @ self.obs_rotation[tie_b]
+            tie_center_a = (
+                torch.exp(log_scale[tie_chunk_a])[:, None]
+                * torch.einsum(
+                    "nij,nj->ni", chunk_rotation[tie_chunk_a], self.obs_center[tie_a]
+                )
+                + chunk_translation[tie_chunk_a]
+            )
+            tie_center_b = (
+                torch.exp(log_scale[tie_chunk_b])[:, None]
+                * torch.einsum(
+                    "nij,nj->ni", chunk_rotation[tie_chunk_b], self.obs_center[tie_b]
+                )
+                + chunk_translation[tie_chunk_b]
+            )
+            tie_translation_sq = torch.sum((tie_center_a - tie_center_b) ** 2, dim=-1)
+            tie_rotation_sq = torch.sum(
+                so3_log(tie_rotation_a.transpose(-1, -2) @ tie_rotation_b) ** 2,
+                dim=-1,
+            )
+            overlap_tie_translation = self.robust_mean(
+                tie_translation_sq,
+                float(self.cfg["sigma_overlap_tie_translation"]),
+            )
+            overlap_tie_rotation = self.robust_mean(
+                tie_rotation_sq,
+                float(self.cfg["sigma_overlap_tie_rotation"]),
+            )
+            overlap_tie_translation_rmse = torch.sqrt(
+                tie_translation_sq.mean().clamp_min(0.0)
+            )
+            overlap_tie_rotation_rmse = torch.sqrt(
+                tie_rotation_sq.mean().clamp_min(0.0)
+            )
+        else:
+            overlap_tie_translation = zero
+            overlap_tie_rotation = zero
+            overlap_tie_translation_rmse = zero
+            overlap_tie_rotation_rmse = zero
+
+        # UniSim scale anchor from matching-pixel depth ratios.  Pose bridges
+        # alone leave relative chunk scale weakly observable, so scale receives
+        # its own one-dimensional robust residual.
+        scale_anchor_mask = (
+            (self.scale_anchor_chunk_a == int(chunk_a))
+            & (self.scale_anchor_chunk_b == int(chunk_b))
+        )
+        if torch.any(scale_anchor_mask):
+            scale_a = self.scale_anchor_chunk_a[scale_anchor_mask]
+            scale_b = self.scale_anchor_chunk_b[scale_anchor_mask]
+            scale_residual = (
+                log_scale[scale_b]
+                - log_scale[scale_a]
+                - self.scale_anchor_log_ratio[scale_anchor_mask]
+            )
+            scale_sq = scale_residual ** 2
+            scale_weight = self.scale_anchor_weight[scale_anchor_mask]
+            scale_weight = scale_weight / scale_weight.mean().clamp_min(1e-12)
+            overlap_scale_anchor = self.robust_mean(
+                scale_sq,
+                float(self.cfg["sigma_overlap_scale_anchor"]),
+                scale_weight,
+            )
+            overlap_scale_anchor_rmse = torch.sqrt(
+                (scale_sq * scale_weight).sum() / scale_weight.sum().clamp_min(1e-12)
+            )
+        else:
+            overlap_scale_anchor = zero
+            overlap_scale_anchor_rmse = zero
+
+        # Robust adjacent Sim(3) measurement factor.  The measurement maps
+        # chunk B into chunk A.  Both absolute chunk transforms remain live
+        # variables in this same objective, together with body pose and rig.
+        pairwise_mask = (
+            (self.pairwise_chunk_a == int(chunk_a))
+            & (self.pairwise_chunk_b == int(chunk_b))
+        )
+        if torch.any(pairwise_mask):
+            pair_a = self.pairwise_chunk_a[pairwise_mask]
+            pair_b = self.pairwise_chunk_b[pairwise_mask]
+            scale_residual = (
+                log_scale[pair_b]
+                - log_scale[pair_a]
+                - self.pairwise_log_scale[pairwise_mask]
+            )
+            predicted_rotation = (
+                chunk_rotation[pair_a].transpose(-1, -2)
+                @ chunk_rotation[pair_b]
+            )
+            rotation_residual = so3_log(
+                self.pairwise_rotation[pairwise_mask].transpose(-1, -2)
+                @ predicted_rotation
+            )
+            predicted_translation = torch.exp(-log_scale[pair_a])[:, None] * torch.einsum(
+                "nij,nj->ni",
+                chunk_rotation[pair_a].transpose(-1, -2),
+                chunk_translation[pair_b] - chunk_translation[pair_a],
+            )
+            translation_residual = (
+                predicted_translation - self.pairwise_translation[pairwise_mask]
+            )
+            pairwise_scale_sq = scale_residual ** 2
+            pairwise_rotation_sq = torch.sum(rotation_residual ** 2, dim=-1)
+            pairwise_translation_sq = torch.sum(translation_residual ** 2, dim=-1)
+            pairwise_scale = self.robust_mean(
+                pairwise_scale_sq, float(self.cfg["sigma_pairwise_scale"])
+            )
+            pairwise_rotation_loss = self.robust_mean(
+                pairwise_rotation_sq, float(self.cfg["sigma_pairwise_rotation"])
+            )
+            pairwise_translation_loss = self.robust_mean(
+                pairwise_translation_sq, float(self.cfg["sigma_pairwise_translation"])
+            )
+            pairwise_scale_rmse = torch.sqrt(pairwise_scale_sq.mean().clamp_min(0.0))
+            pairwise_rotation_rmse = torch.sqrt(pairwise_rotation_sq.mean().clamp_min(0.0))
+            pairwise_translation_rmse = torch.sqrt(pairwise_translation_sq.mean().clamp_min(0.0))
+        else:
+            pairwise_scale = zero
+            pairwise_rotation_loss = zero
+            pairwise_translation_loss = zero
+            pairwise_scale_rmse = zero
+            pairwise_rotation_rmse = zero
+            pairwise_translation_rmse = zero
+
         active_time = torch.zeros(
             body_center.shape[0], dtype=torch.bool, device=self.device
         )
@@ -925,6 +1120,12 @@ class RigAwareJointModel(torch.nn.Module):
             + float(self.cfg["lambda_relative_position"]) * relative_position
             + float(self.cfg["lambda_relative_rotation"]) * relative_rotation
             + float(self.cfg["lambda_point"]) * point
+            + float(self.cfg.get("lambda_overlap_pose_tie", 0.0))
+            * (overlap_tie_translation + overlap_tie_rotation)
+            + float(self.cfg.get("lambda_overlap_scale_anchor", 0.0))
+            * overlap_scale_anchor
+            + float(self.cfg.get("lambda_pairwise_sim3", 0.0))
+            * (pairwise_scale + pairwise_rotation_loss + pairwise_translation_loss)
             + float(self.cfg["lambda_visual_rotation"]) * visual_rotation_loss
             + float(self.cfg.get("lambda_relative_pose_local", 0.0))
             * (motion_local_translation + motion_local_rotation)
@@ -943,6 +1144,12 @@ class RigAwareJointModel(torch.nn.Module):
             "rig_relative_position": relative_position,
             "rig_relative_rotation": relative_rotation,
             "point": point,
+            "overlap_tie_translation": overlap_tie_translation,
+            "overlap_tie_rotation": overlap_tie_rotation,
+            "overlap_scale_anchor": overlap_scale_anchor,
+            "pairwise_scale": pairwise_scale,
+            "pairwise_rotation": pairwise_rotation_loss,
+            "pairwise_translation": pairwise_translation_loss,
             "visual_rotation": visual_rotation_loss,
             "overlap_motion_local_translation": motion_local_translation,
             "overlap_motion_local_rotation": motion_local_rotation,
@@ -956,6 +1163,12 @@ class RigAwareJointModel(torch.nn.Module):
             "rig_relative_position_rmse": relative_position_rmse,
             "rig_relative_rotation_rmse": relative_rotation_rmse,
             "point_rmse": point_rmse,
+            "overlap_tie_translation_rmse": overlap_tie_translation_rmse,
+            "overlap_tie_rotation_rmse": overlap_tie_rotation_rmse,
+            "overlap_scale_anchor_rmse": overlap_scale_anchor_rmse,
+            "pairwise_scale_rmse": pairwise_scale_rmse,
+            "pairwise_rotation_rmse": pairwise_rotation_rmse,
+            "pairwise_translation_rmse": pairwise_translation_rmse,
             "visual_rotation_rmse": visual_rmse,
             "overlap_motion_translation_rmse": motion_translation_rmse,
             "overlap_motion_rotation_rmse": motion_rotation_rmse,

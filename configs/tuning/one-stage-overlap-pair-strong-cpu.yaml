@@ -1,0 +1,7 @@
+inherit_from: "configs/tuning/one-stage-overlap-final-cpu.yaml"
+
+# Prevent small per-overlap Sim(3) residuals from accumulating into global
+# scale/translation drift while retaining the shared joint body/rig solve.
+Model:
+  rig_aware:
+    lambda_pairwise_sim3: 10.0

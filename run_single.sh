@@ -12,7 +12,7 @@ MODEL    VGGT, VGGT-Omega, Pi3, or Map (default: VGGT)
 Environment overrides:
   PYTHON_BIN, CUDA_VISIBLE_DEVICES, DATA_ROOT, OUTPUT_ROOT,
   RUN_OUTPUT_DIR, POSE_OUTPUT_ROOT, CONFIG, PREFLIGHT_ONLY,
-  CHUNK_BATCH_SIZE, JSON_ONLY
+  CHUNK_BATCH_SIZE, JSON_ONLY, EVAL_SIM3_BASELINE
 EOF
 }
 
@@ -59,7 +59,15 @@ esac
 data_root="${DATA_ROOT:-${default_data_root}}"
 output_root="${OUTPUT_ROOT:-${repo_root}/exps/${dataset}-multiview/runs}"
 output_dir="${RUN_OUTPUT_DIR:-${output_root}/${model}/${scene}}"
-config="${CONFIG:-configs/tuning/joint-visual-${config_prefix}-${config_suffix}}"
+if [[ -n "${CONFIG:-}" ]]; then
+    config="${CONFIG}"
+elif [[ "${dataset}" == "waymo" && "${model}" == "VGGT" ]]; then
+    # Waymo/VGGT uses the coupled streaming solver: chunk Sim(3), body poses
+    # and the shared rig are optimized by one objective per overlap window.
+    config="configs/one-stage-overlap-final.yaml"
+else
+    config="configs/tuning/joint-visual-${config_prefix}-${config_suffix}"
+fi
 data_dir="${data_root}/${scene}"
 image_dir="${data_dir}/image"
 pose_dir="${pose_output_root}/${dataset}/${scene}/${model}"
@@ -76,6 +84,14 @@ if [[ "${PREFLIGHT_ONLY:-0}" == "1" ]]; then
     echo "Data: ${data_dir}"
     echo "Config: ${config}"
     echo "Output: ${output_dir}"
+    exit 0
+fi
+
+# A pruned JSON-only run is complete even though its reconstruction artifacts
+# have intentionally been removed. This makes full benchmarks safely resumable
+# without rebuilding scenes that already produced valid metrics.
+if [[ "${JSON_ONLY:-0}" == "1" && -f "${output_dir}/eval_metrics.json" ]]; then
+    echo "Reusing JSON-only evaluation: ${output_dir}/eval_metrics.json"
     exit 0
 fi
 
@@ -111,7 +127,7 @@ eval_args=(
 
 if [[ ! -f "${output_dir}/eval_metrics.json" ]]; then
     sim3_dir="${output_dir}/_alignment_variants/sim3"
-    if [[ -d "${sim3_dir}" ]]; then
+    if [[ "${EVAL_SIM3_BASELINE:-0}" == "1" && -d "${sim3_dir}" ]]; then
         "${python_bin}" eval/eval_waymo.py "${eval_args[@]}" \
             --pred "${sim3_dir}" --metrics_name sim3_eval_metrics.json
     fi
@@ -132,6 +148,11 @@ done
 }
 
 if [[ "${JSON_ONLY:-0}" == "1" ]]; then
+    prune_args=("${output_dir}" --metrics-name eval_metrics.json)
+    if [[ -f "${output_dir}/sim3_eval_metrics.json" ]]; then
+        prune_args+=(--metrics-name sim3_eval_metrics.json)
+    fi
+    "${python_bin}" scripts/prune_to_eval_json.py "${prune_args[@]}"
     echo "Metrics: ${output_dir}/eval_metrics.json"
     exit 0
 fi

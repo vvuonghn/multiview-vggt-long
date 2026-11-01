@@ -1,0 +1,5 @@
+inherit_from: "configs/tuning/one-stage-unisim-core-waymo.yaml"
+
+Model:
+  rig_aware:
+    device: "cpu"

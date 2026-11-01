@@ -44,6 +44,15 @@ def _make_data(chunk_count=1, time_count=1):
         point_a=_empty((0, 3)),
         point_b=_empty((0, 3)),
         point_weight=_empty(0),
+        scale_anchor_chunk_a=_empty(0, np.int64),
+        scale_anchor_chunk_b=_empty(0, np.int64),
+        scale_anchor_log_ratio=_empty(0),
+        scale_anchor_weight=_empty(0),
+        pairwise_chunk_a=_empty(0, np.int64),
+        pairwise_chunk_b=_empty(0, np.int64),
+        pairwise_log_scale=_empty(0),
+        pairwise_rotation=_empty((0, 3, 3)),
+        pairwise_translation=_empty((0, 3)),
         reproj_chunk=_empty(0, np.int64),
         reproj_time=_empty(0, np.int64),
         reproj_camera=_empty(0, np.int64),
@@ -88,6 +97,42 @@ def _make_model(data):
 
 
 class RigAwareModelTest(unittest.TestCase):
+    def test_unisim_overlap_tie_and_scale_anchor_are_joint_factors(self):
+        data = _make_data(chunk_count=2, time_count=1)
+        identity = np.eye(3, dtype=np.float64)
+        data.obs_chunk = np.array([0, 0, 1, 1], dtype=np.int64)
+        data.obs_time = np.zeros(4, dtype=np.int64)
+        data.obs_camera = np.array([0, 1, 0, 1], dtype=np.int64)
+        data.obs_rotation = np.stack([identity] * 4)
+        data.obs_center = np.array(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0],
+             [0.0, 0.0, 0.0], [0.5, 0.0, 0.0]],
+            dtype=np.float64,
+        )
+        data.scale_anchor_chunk_a = np.array([0], dtype=np.int64)
+        data.scale_anchor_chunk_b = np.array([1], dtype=np.int64)
+        data.scale_anchor_log_ratio = np.array([math.log(2.0)], dtype=np.float64)
+        data.scale_anchor_weight = np.ones(1, dtype=np.float64)
+        cfg = deepcopy(DEFAULT_RIG_AWARE_CONFIG)
+        cfg.update(
+            {
+                "dtype": "float64",
+                "lambda_overlap_pose_tie": 1.0,
+                "lambda_overlap_scale_anchor": 1.0,
+            }
+        )
+        model = RigAwareJointModel(data, cfg, device=torch.device("cpu"))
+
+        before = model.overlap_window_loss(0, 1)
+        with torch.no_grad():
+            model.chunk_log_scale[1] = math.log(2.0)
+        after = model.overlap_window_loss(0, 1)
+
+        self.assertEqual(model.overlap_tie_obs_a.numel(), 2)
+        self.assertGreater(float(before["overlap_scale_anchor"]), 0.0)
+        self.assertAlmostEqual(float(after["overlap_scale_anchor"]), 0.0, places=10)
+        self.assertLess(float(after["overlap_tie_translation"]), float(before["overlap_tie_translation"]))
+
     def test_post_rotation_refinement_does_not_move_translation_scale_or_rig(self):
         model = _make_model(_make_data())
         with torch.no_grad():
@@ -253,6 +298,51 @@ class RigAwareModelTest(unittest.TestCase):
         aligned = model.overlap_window_loss(0, 1)
         self.assertLess(aligned["total"].item(), initial["total"].item())
         self.assertLess(aligned["point_rmse"].item(), 1e-10)
+
+    def test_pairwise_sim3_is_a_factor_not_an_initialization(self):
+        data = _make_data(chunk_count=2, time_count=1)
+        data.pairwise_chunk_a = np.array([0], dtype=np.int64)
+        data.pairwise_chunk_b = np.array([1], dtype=np.int64)
+        data.pairwise_log_scale = np.array([math.log(2.0)], dtype=np.float64)
+        data.pairwise_rotation = np.eye(3, dtype=np.float64)[None]
+        data.pairwise_translation = np.array([[3.0, 0.0, 0.0]], dtype=np.float64)
+        model = _make_model(data)
+        model.cfg["lambda_pairwise_sim3"] = 1.0
+
+        # Parameters still start at identity; the measurement supplies a
+        # gradient inside the joint window objective rather than x0.
+        self.assertAlmostEqual(model.chunk_log_scale[1].item(), 0.0)
+        self.assertAlmostEqual(model.chunk_translation[1, 0].item(), 0.0)
+        loss = model.overlap_window_loss(0, 1)
+        loss["total"].backward()
+        self.assertGreater(abs(model.chunk_log_scale.grad[1].item()), 0.0)
+        self.assertGreater(abs(model.chunk_translation.grad[1, 0].item()), 0.0)
+
+        model.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            model.chunk_log_scale[1] = math.log(2.0)
+            model.chunk_translation[1, 0] = 3.0
+        aligned = model.overlap_window_loss(0, 1)
+        self.assertLess(aligned["pairwise_scale_rmse"].item(), 1e-10)
+        self.assertLess(aligned["pairwise_translation_rmse"].item(), 1e-10)
+
+    def test_body_center_projection_matches_transformed_front_consensus(self):
+        data = _make_data(chunk_count=2, time_count=1)
+        identity = np.eye(3, dtype=np.float64)
+        data.obs_chunk = np.array([0, 1], dtype=np.int64)
+        data.obs_time = np.array([0, 0], dtype=np.int64)
+        data.obs_camera = np.array([0, 0], dtype=np.int64)
+        data.obs_rotation = np.stack([identity, identity])
+        data.obs_center = np.array([[2.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+        model = _make_model(data)
+        with torch.no_grad():
+            model.chunk_translation[1, 0] = 1.0
+            model.body_center[0, 0] = 99.0
+
+        model.project_body_centers_from_front()
+
+        # Both transformed observations equal [2, 0, 0].
+        self.assertAlmostEqual(model.body_center[0, 0].item(), 2.0, places=8)
 
     def test_visual_translation_gate_suppresses_high_support_outlier(self):
         translation = (

@@ -29,6 +29,15 @@ class RigAwareData:
     point_a: np.ndarray
     point_b: np.ndarray
     point_weight: np.ndarray
+    scale_anchor_chunk_a: np.ndarray
+    scale_anchor_chunk_b: np.ndarray
+    scale_anchor_log_ratio: np.ndarray
+    scale_anchor_weight: np.ndarray
+    pairwise_chunk_a: np.ndarray
+    pairwise_chunk_b: np.ndarray
+    pairwise_log_scale: np.ndarray
+    pairwise_rotation: np.ndarray
+    pairwise_translation: np.ndarray
     reproj_chunk: np.ndarray
     reproj_time: np.ndarray
     reproj_camera: np.ndarray
@@ -419,12 +428,43 @@ def _sample_point_edges(
         weights = weights[keep]
 
     frame_idx, y_idx, x_idx = idx[:, 0], idx[:, 1], idx[:, 2]
+    sampled_a = points_a[frame_idx, y_idx, x_idx].astype(np.float64)
+    sampled_b = points_b[frame_idx, y_idx, x_idx].astype(np.float64)
+
+    # Depth is measured in each predicted camera frame.  Euclidean distance
+    # from the local camera center is invariant to the local camera rotation,
+    # so no convention-dependent world-to-camera conversion is required.
+    centers_a = np.asarray(data_a["extrinsic"], dtype=np.float64)[local_a, :3, 3]
+    centers_b = np.asarray(data_b["extrinsic"], dtype=np.float64)[local_b, :3, 3]
+    depth_a = np.linalg.norm(sampled_a - centers_a[frame_idx], axis=-1)
+    depth_b = np.linalg.norm(sampled_b - centers_b[frame_idx], axis=-1)
+    valid_depth = (
+        np.isfinite(depth_a)
+        & np.isfinite(depth_b)
+        & (depth_a > 1e-6)
+        & (depth_b > 1e-6)
+    )
+    if np.any(valid_depth):
+        log_ratios = np.log(depth_a[valid_depth]) - np.log(depth_b[valid_depth])
+        ratio_weights = weights[valid_depth]
+        order = np.argsort(log_ratios)
+        cumulative = np.cumsum(ratio_weights[order])
+        # Use a weighted median so a small moving foreground region cannot set
+        # the scale shared by the complete overlap.
+        sorted_ratios = log_ratios[order]
+        log_depth_ratio = float(sorted_ratios[np.searchsorted(cumulative, 0.5 * cumulative[-1])])
+        scale_support = float(np.sum(ratio_weights))
+    else:
+        log_depth_ratio = np.nan
+        scale_support = 0.0
     return (
         np.full(len(idx), chunk_a["idx"], dtype=np.int64),
         np.full(len(idx), chunk_b["idx"], dtype=np.int64),
-        points_a[frame_idx, y_idx, x_idx].astype(np.float64),
-        points_b[frame_idx, y_idx, x_idx].astype(np.float64),
+        sampled_a,
+        sampled_b,
         weights,
+        log_depth_ratio,
+        scale_support,
     )
 
 
@@ -533,8 +573,9 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
         and not cfg.get("overlap_use_pairwise_sim3_init", False)
     )
     if use_identity_overlap_init:
-        # Retain the identity-start ablation, but allow the selected overlap
-        # policy to use the robust geometric solver strictly as an initializer.
+        # No independently solved Sim(3) is injected. The streaming optimizer
+        # propagates x0 from its geometric separator and estimates the new
+        # chunk Sim(3) together with body poses and the shared rig.
         absolute_sim3 = [
             (1.0, np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64))
             for _ in range(chunk_count)
@@ -693,12 +734,46 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
         point_b = np.concatenate([p[3] for p in edge_parts], axis=0)
         point_weight = np.concatenate([p[4] for p in edge_parts])
         point_weight = point_weight / (np.mean(point_weight) + 1e-12)
+        valid_scale_parts = [p for p in edge_parts if np.isfinite(p[5]) and p[6] > 0]
+        scale_anchor_chunk_a = np.asarray([p[0][0] for p in valid_scale_parts], dtype=np.int64)
+        scale_anchor_chunk_b = np.asarray([p[1][0] for p in valid_scale_parts], dtype=np.int64)
+        scale_anchor_log_ratio = np.asarray([p[5] for p in valid_scale_parts], dtype=np.float64)
+        scale_anchor_weight = np.asarray([p[6] for p in valid_scale_parts], dtype=np.float64)
+        if scale_anchor_weight.size:
+            scale_anchor_weight /= np.mean(scale_anchor_weight) + 1e-12
     else:
         point_chunk_a = np.empty(0, dtype=np.int64)
         point_chunk_b = np.empty(0, dtype=np.int64)
         point_a = np.empty((0, 3), dtype=np.float64)
         point_b = np.empty((0, 3), dtype=np.float64)
         point_weight = np.empty(0, dtype=np.float64)
+        scale_anchor_chunk_a = np.empty(0, dtype=np.int64)
+        scale_anchor_chunk_b = np.empty(0, dtype=np.int64)
+        scale_anchor_log_ratio = np.empty(0, dtype=np.float64)
+        scale_anchor_weight = np.empty(0, dtype=np.float64)
+
+    # Adjacent overlap measurements map chunk B coordinates into chunk A
+    # coordinates.  They are observations for the joint objective, not an
+    # independently accumulated trajectory or an optimizer initialization.
+    pairwise_count = min(len(sequential_sim3), max(chunk_count - 1, 0))
+    if pairwise_count:
+        pairwise_chunk_a = np.arange(pairwise_count, dtype=np.int64)
+        pairwise_chunk_b = pairwise_chunk_a + 1
+        pairwise_log_scale = np.log(
+            np.asarray([sequential_sim3[idx][0] for idx in range(pairwise_count)], dtype=np.float64)
+        )
+        pairwise_rotation = np.stack(
+            [np.asarray(sequential_sim3[idx][1], dtype=np.float64) for idx in range(pairwise_count)]
+        )
+        pairwise_translation = np.stack(
+            [np.asarray(sequential_sim3[idx][2], dtype=np.float64) for idx in range(pairwise_count)]
+        )
+    else:
+        pairwise_chunk_a = np.empty(0, dtype=np.int64)
+        pairwise_chunk_b = np.empty(0, dtype=np.int64)
+        pairwise_log_scale = np.empty(0, dtype=np.float64)
+        pairwise_rotation = np.empty((0, 3, 3), dtype=np.float64)
+        pairwise_translation = np.empty((0, 3), dtype=np.float64)
 
     reproj = _sample_reprojection_points(
         chunks,
@@ -758,6 +833,15 @@ def build_rig_aware_data(runner, sequential_sim3, cfg):
         point_a=point_a,
         point_b=point_b,
         point_weight=point_weight,
+        scale_anchor_chunk_a=scale_anchor_chunk_a,
+        scale_anchor_chunk_b=scale_anchor_chunk_b,
+        scale_anchor_log_ratio=scale_anchor_log_ratio,
+        scale_anchor_weight=scale_anchor_weight,
+        pairwise_chunk_a=pairwise_chunk_a,
+        pairwise_chunk_b=pairwise_chunk_b,
+        pairwise_log_scale=pairwise_log_scale,
+        pairwise_rotation=pairwise_rotation,
+        pairwise_translation=pairwise_translation,
         reproj_chunk=reproj[0],
         reproj_time=reproj[1],
         reproj_camera=reproj[2],
