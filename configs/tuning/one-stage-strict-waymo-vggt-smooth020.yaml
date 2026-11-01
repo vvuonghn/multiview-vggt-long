@@ -1,0 +1,5 @@
+inherit_from: "configs/tuning/one-stage-strict-waymo-vggt-smooth.yaml"
+
+Model:
+  rig_aware:
+    lambda_velocity: 0.20

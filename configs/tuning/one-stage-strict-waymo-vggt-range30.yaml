@@ -1,0 +1,4 @@
+inherit_from: "configs/tuning/one-stage-strict-waymo-vggt.yaml"
+Model:
+  Pointcloud_Save:
+    max_point_distance: 30.0

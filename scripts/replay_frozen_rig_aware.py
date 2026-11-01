@@ -174,7 +174,9 @@ def refine_centers_with_visual_directions(result, image_root: Path, intrinsic_ro
     }
 
 
-def refusion(source: Path, output: Path, export, poses, frame_indices, config):
+def refusion(
+    source: Path, output: Path, export, poses, frame_indices, config, camera_order
+):
     point_config = config["Model"]["Pointcloud_Save"]
     pcd_dir = output / "pcd"
     pcd_dir.mkdir(exist_ok=True)
@@ -183,29 +185,76 @@ def refusion(source: Path, output: Path, export, poses, frame_indices, config):
     )
     if center_mode not in ("body_pose", "chunk_observation"):
         raise ValueError(f"unsupported rig_aware.refusion_center_mode: {center_mode}")
+    pose_mode = config.get("Model", {}).get("rig_aware", {}).get(
+        "refusion_pose_mode", "camera_pose"
+    )
+    if pose_mode not in ("camera_pose", "chunk_sim3"):
+        raise ValueError(f"unsupported rig_aware.refusion_pose_mode: {pose_mode}")
     diagnostics = {
         "chunks": [],
         "method": "cycle-gated visual factors + scaled pose re-fusion",
         "center_mode": center_mode,
+        "pose_mode": pose_mode,
     }
     for chunk, global_indices in enumerate(frame_indices):
         data = np.load(source / "_tmp_results_unaligned" / f"chunk_{chunk}.npy", allow_pickle=True).item()
         points = np.asarray(data["world_points"]).copy()
         old_poses = np.asarray(data["extrinsic"])
         scale = float(export["chunk_scale"][chunk])
+        # Far monocular points dominate predicted-to-GT accuracy error.  A
+        # camera-relative range gate is estimator-only (no lidar/GT access)
+        # and remains invariant to the chunk coordinate frame.  Apply the
+        # optimized chunk scale so the threshold is in fused-world units.
+        max_point_distance = point_config.get("max_point_distance")
+        if max_point_distance is not None:
+            camera_centers = old_poses[:, None, None, :3, 3]
+            point_distance = scale * np.linalg.norm(
+                points - camera_centers, axis=-1
+            )
+        else:
+            point_distance = None
         chunk_rotation = export["chunk_rotation"][chunk]
         chunk_translation = export["chunk_translation"][chunk]
-        for local, global_index in enumerate(global_indices):
-            new_pose = poses[global_index].copy()
-            if center_mode == "chunk_observation":
-                new_pose[:3, 3] = (
-                    scale * (chunk_rotation @ old_poses[local, :3, 3])
-                    + chunk_translation
-                )
-            points[local] = transform_frame_points(
-                points[local], old_poses[local], new_pose, scale
+        if pose_mode == "chunk_sim3":
+            # Dense point maps already share the chunk coordinate system used
+            # by the raw-overlap objective.  Apply its optimized Sim(3)
+            # directly; per-frame body/rig warping would deform this internally
+            # consistent submap after it has been aligned.
+            points = (
+                scale * np.einsum("ij,...j->...i", chunk_rotation, points)
+                + chunk_translation
             )
-        confidence = np.asarray(data["world_points_conf"])
+        else:
+            for local, global_index in enumerate(global_indices):
+                new_pose = poses[global_index].copy()
+                if center_mode == "chunk_observation":
+                    new_pose[:3, 3] = (
+                        scale * (chunk_rotation @ old_poses[local, :3, 3])
+                        + chunk_translation
+                    )
+                points[local] = transform_frame_points(
+                    points[local], old_poses[local], new_pose, scale
+                )
+        confidence = np.asarray(data["world_points_conf"]).copy()
+        pointcloud_cameras = point_config.get("cameras")
+        if pointcloud_cameras:
+            selected_cameras = {
+                camera_order.index(name)
+                for name in pointcloud_cameras
+                if name in camera_order
+            }
+            for local_index in range(confidence.shape[0]):
+                if local_index % len(camera_order) not in selected_cameras:
+                    confidence[local_index] = 0.0
+        if point_distance is not None:
+            confidence[point_distance > float(max_point_distance)] = 0.0
+        min_image_row_fraction = float(
+            point_config.get("min_image_row_fraction", 0.0)
+        )
+        if min_image_row_fraction > 0.0:
+            image_height = confidence.shape[-2]
+            first_row = int(round(min_image_row_fraction * image_height))
+            confidence[..., :first_row, :] = 0.0
         valid = confidence[np.isfinite(confidence) & (confidence > 0)]
         percentile = float(point_config["conf_threshold_coef"])
         percentile = percentile * 100.0 if percentile <= 1.0 else percentile
@@ -216,7 +265,15 @@ def refusion(source: Path, output: Path, export, poses, frame_indices, config):
             points, colors, confidence, str(pcd_dir / f"{chunk}_pcd.ply"), threshold,
             sample_ratio=float(point_config["sample_ratio"]),
         )
-        diagnostics["chunks"].append({"chunk": chunk, "scale": scale, "confidence_threshold": threshold})
+        diagnostics["chunks"].append({
+            "chunk": chunk,
+            "scale": scale,
+            "confidence_threshold": threshold,
+            "max_point_distance": max_point_distance,
+            "min_image_row_fraction": min_image_row_fraction,
+            "pose_mode": pose_mode,
+            "pointcloud_cameras": pointcloud_cameras,
+        })
     merge_ply_files(str(pcd_dir), str(pcd_dir / "combined_pcd.ply"))
     (output / "refusion.json").write_text(json.dumps(diagnostics, indent=2), encoding="utf-8")
 
@@ -326,6 +383,7 @@ def main():
             poses,
             frame_indices,
             config,
+            camera_order,
         )
 
 

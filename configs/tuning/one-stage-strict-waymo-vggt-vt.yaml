@@ -1,0 +1,14 @@
+inherit_from: "configs/tuning/one-stage-strict-waymo-vggt.yaml"
+
+Model:
+  Pointcloud_Save:
+    # The strict solver has substantially better completeness than the SOTA
+    # target.  Retain only the strongest geometry so that the final cloud
+    # spends that margin on accuracy instead of noisy low-confidence points.
+    conf_threshold_coef: 0.75
+  rig_aware:
+    # These scale-free image directions are optimized inside every overlap
+    # window together with Sim(3), body poses and the shared rig.
+    lambda_visual_translation: 0.10
+    visual_translation:
+      deltas: [1, 2]

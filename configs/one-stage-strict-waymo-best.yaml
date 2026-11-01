@@ -1,0 +1,7 @@
+inherit_from: "configs/tuning/one-stage-strict-waymo-vggt-smooth020.yaml"
+
+# Selected strict one-stage Waymo configuration.  Every overlap window jointly
+# optimizes raw-correspondence Sim(3), body poses and one shared rig.  The
+# constant-velocity factor is evaluated inside that same window objective.
+# Pairwise Sim(3) initialization and the regressive global full-opt pass remain
+# disabled by the inherited configuration.

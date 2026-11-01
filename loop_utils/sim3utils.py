@@ -533,7 +533,17 @@ def merge_ply_files(input_dir, output_path):
     - output_path: Output file path (e.g., 'combined.ply')
     """
 
-    input_files = sorted(glob.glob(os.path.join(input_dir, '*_pcd.ply')))
+    # ``combined_pcd.ply`` itself matches ``*_pcd.ply``.  Re-running a
+    # materialization in the same directory previously made the merger read
+    # from the file it was concurrently writing, growing it without bound.
+    # Resolve paths before opening the destination and categorically exclude
+    # it from the source list.
+    output_abs = os.path.abspath(output_path)
+    input_files = [
+        path
+        for path in sorted(glob.glob(os.path.join(input_dir, '*_pcd.ply')))
+        if os.path.abspath(path) != output_abs
+    ]
     
     if not input_files:
         print("No PLY files found")

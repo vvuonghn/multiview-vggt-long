@@ -957,6 +957,45 @@ class RigAwareJointModel(torch.nn.Module):
             body_center.shape[0], dtype=torch.bool, device=self.device
         )
         active_time[torch.unique(obs_time)] = True
+
+        # Constant-velocity priors must be part of the streaming objective,
+        # not only the optional global optimizer.  Restrict triples to the
+        # active pair-window so no future state leaks into the current solve.
+        if body_center.shape[0] >= 3:
+            smooth_mask = active_time[:-2] & active_time[1:-1] & active_time[2:]
+        else:
+            smooth_mask = torch.zeros(0, dtype=torch.bool, device=self.device)
+        if torch.any(smooth_mask):
+            velocity = body_center[1:] - body_center[:-1]
+            acceleration = velocity[1:] - velocity[:-1]
+            velocity_sq = torch.sum(acceleration[smooth_mask] ** 2, dim=-1)
+            window_velocity = self.robust_mean(
+                velocity_sq, float(self.cfg["sigma_velocity"])
+            )
+            window_velocity_rmse = torch.sqrt(velocity_sq.mean().clamp_min(0.0))
+
+            body_relative_rotation = (
+                body_rotation[:-1].transpose(-1, -2) @ body_rotation[1:]
+            )
+            angular_acceleration = so3_log(
+                body_relative_rotation[:-1].transpose(-1, -2)
+                @ body_relative_rotation[1:]
+            )
+            rotation_smooth_sq = torch.sum(
+                angular_acceleration[smooth_mask] ** 2, dim=-1
+            )
+            window_rotation_smoothness = self.robust_mean(
+                rotation_smooth_sq, float(self.cfg["sigma_rotation_velocity"])
+            )
+            window_rotation_smoothness_rmse = torch.sqrt(
+                rotation_smooth_sq.mean().clamp_min(0.0)
+            )
+        else:
+            window_velocity = zero
+            window_velocity_rmse = zero
+            window_rotation_smoothness = zero
+            window_rotation_smoothness_rmse = zero
+
         visual_mask = (
             active_time[self.visual_rotation_time_a]
             & active_time[self.visual_rotation_time_b]
@@ -983,6 +1022,78 @@ class RigAwareJointModel(torch.nn.Module):
         else:
             visual_rotation_loss = zero
             visual_rmse = zero
+
+        # Scale-free image translation factors belong to the same active
+        # window as the raw overlap and rig bridge factors.  Keeping them in
+        # this objective (instead of applying a later trajectory-only pass)
+        # lets image motion correct body centers while Sim(3) scale and the
+        # shared rig are still live variables.
+        visual_translation_mask = (
+            active_time[self.visual_translation_time_a]
+            & active_time[self.visual_translation_time_b]
+        )
+        if torch.any(visual_translation_mask):
+            visual_time_a = self.visual_translation_time_a[visual_translation_mask]
+            visual_time_b = self.visual_translation_time_b[visual_translation_mask]
+            visual_ra = body_rotation[visual_time_a]
+            if not self.cfg.get("visual_translation_updates_rotation", False):
+                visual_ra = visual_ra.detach()
+            visual_delta = body_center[visual_time_b] - body_center[visual_time_a]
+            visual_predicted = torch.nn.functional.normalize(
+                torch.einsum(
+                    "nij,nj->ni", visual_ra.transpose(-1, -2), visual_delta
+                ),
+                dim=-1,
+            )
+            visual_direction = torch.nn.functional.normalize(
+                self.visual_translation_direction[visual_translation_mask], dim=-1
+            )
+            visual_direction_residual = torch.linalg.cross(
+                visual_predicted, visual_direction, dim=-1
+            )
+            visual_prior_delta = (
+                self.body_center_prior[visual_time_b]
+                - self.body_center_prior[visual_time_a]
+            )
+            visual_prior_length = torch.linalg.norm(visual_prior_delta, dim=-1)
+            visual_current_length = torch.linalg.norm(visual_delta, dim=-1)
+            valid_visual_length = visual_prior_length > 1e-5
+            visual_step_scale = (
+                torch.median(visual_prior_length[valid_visual_length]).clamp_min(1e-3)
+                if torch.any(valid_visual_length)
+                else torch.as_tensor(1.0, dtype=self.dtype, device=self.device)
+            )
+            visual_length_residual = (
+                visual_current_length - visual_prior_length
+            ) / visual_step_scale
+            visual_translation_sq = (
+                torch.sum(visual_direction_residual ** 2, dim=-1)
+                + 0.25 * visual_length_residual ** 2
+            )
+            visual_translation_weight = self.visual_translation_weight[
+                visual_translation_mask
+            ]
+            visual_translation_weight = visual_translation_weight / (
+                visual_translation_weight.mean().clamp_min(1e-12)
+            )
+            visual_translation_reliability = (
+                self.visual_translation_reliability.clamp(0.0, 1.0)
+            )
+            visual_translation_loss = (
+                visual_translation_reliability
+                * self.robust_mean(
+                    visual_translation_sq,
+                    float(self.cfg["sigma_pose_graph_translation"]),
+                    visual_translation_weight,
+                )
+            )
+            visual_translation_rmse = torch.sqrt(
+                (visual_translation_sq * visual_translation_weight).sum()
+                / visual_translation_weight.sum().clamp_min(1e-12)
+            )
+        else:
+            visual_translation_loss = zero
+            visual_translation_rmse = zero
 
         # Preserve raw within-chunk motion without requiring any global Sim(3)
         # initialization.  Rotation and translation are expressed in the
@@ -1127,10 +1238,15 @@ class RigAwareJointModel(torch.nn.Module):
             + float(self.cfg.get("lambda_pairwise_sim3", 0.0))
             * (pairwise_scale + pairwise_rotation_loss + pairwise_translation_loss)
             + float(self.cfg["lambda_visual_rotation"]) * visual_rotation_loss
+            + float(self.cfg.get("lambda_visual_translation", 0.0))
+            * visual_translation_loss
             + float(self.cfg.get("lambda_relative_pose_local", 0.0))
             * (motion_local_translation + motion_local_rotation)
             + float(self.cfg.get("lambda_relative_pose_multiscale", 0.0))
             * (motion_multiscale_translation + motion_multiscale_rotation)
+            + float(self.cfg.get("lambda_velocity", 0.0)) * window_velocity
+            + float(self.cfg.get("lambda_rotation_smoothness", 0.0))
+            * window_rotation_smoothness
             + float(self.cfg.get("lambda_overlap_chunk_state", 10.0)) * chunk_state
             + float(self.cfg.get("lambda_overlap_rig_state", 5.0)) * rig_state
             + float(self.cfg.get("lambda_overlap_body_state", 2.0)) * body_state
@@ -1151,10 +1267,13 @@ class RigAwareJointModel(torch.nn.Module):
             "pairwise_rotation": pairwise_rotation_loss,
             "pairwise_translation": pairwise_translation_loss,
             "visual_rotation": visual_rotation_loss,
+            "visual_translation": visual_translation_loss,
             "overlap_motion_local_translation": motion_local_translation,
             "overlap_motion_local_rotation": motion_local_rotation,
             "overlap_motion_multiscale_translation": motion_multiscale_translation,
             "overlap_motion_multiscale_rotation": motion_multiscale_rotation,
+            "velocity": window_velocity,
+            "rotation_smoothness": window_rotation_smoothness,
             "chunk_state": chunk_state,
             "rig_state": rig_state,
             "body_state": body_state,
@@ -1170,8 +1289,11 @@ class RigAwareJointModel(torch.nn.Module):
             "pairwise_rotation_rmse": pairwise_rotation_rmse,
             "pairwise_translation_rmse": pairwise_translation_rmse,
             "visual_rotation_rmse": visual_rmse,
+            "visual_translation_rmse": visual_translation_rmse,
             "overlap_motion_translation_rmse": motion_translation_rmse,
             "overlap_motion_rotation_rmse": motion_rotation_rmse,
+            "velocity_rmse": window_velocity_rmse,
+            "rotation_smoothness_rmse": window_rotation_smoothness_rmse,
         }
 
     def prior_loss(self):

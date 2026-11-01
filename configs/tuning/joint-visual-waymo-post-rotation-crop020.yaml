@@ -1,0 +1,4 @@
+inherit_from: "configs/tuning/joint-visual-waymo-post-rotation.yaml"
+Model:
+  Pointcloud_Save:
+    min_image_row_fraction: 0.20

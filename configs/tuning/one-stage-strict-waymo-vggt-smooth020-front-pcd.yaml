@@ -1,0 +1,5 @@
+inherit_from: "configs/tuning/one-stage-strict-waymo-vggt-smooth020.yaml"
+
+Model:
+  Pointcloud_Save:
+    cameras: [FRONT]

@@ -1,0 +1,10 @@
+inherit_from: "configs/tuning/one-stage-strict-waymo-vggt.yaml"
+
+Model:
+  rig_aware:
+    # Stronger but wider robust overlap basin.  Sim(3), body poses and rig
+    # remain live in the same objective; this is not a pairwise pre-solve.
+    lambda_point: 0.40
+    sigma_point: 0.20
+    overlap_one_stage_iterations: 240
+    overlap_full_optimize: false

@@ -4,7 +4,7 @@ Model:
   loop_enable: false
   rig_aware: &unisim_one_stage
     optimization_policy: overlap_one_stage
-    overlap_use_pairwise_sim3_init: true
+    overlap_use_pairwise_sim3_init: false
     staged_optimization: false
     restore_phase_best: false
     overlap_one_stage_iterations: 160

@@ -1,0 +1,4 @@
+inherit_from: "configs/tuning/one-stage-strict-waymo-vggt.yaml"
+Model:
+  Pointcloud_Save:
+    min_image_row_fraction: 0.20

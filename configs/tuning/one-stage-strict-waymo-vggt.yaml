@@ -1,0 +1,11 @@
+inherit_from: "configs/one-stage-overlap-final.yaml"
+
+# Strict coupled solve: raw overlap correspondences, body poses and the shared
+# rig enter the same window objective.  No pairwise Sim(3) solver runs first.
+Model:
+  rig_aware:
+    optimization_policy: overlap_one_stage
+    overlap_use_pairwise_sim3_init: false
+    lambda_pairwise_sim3: 0.0
+    lambda_overlap_pose_tie: 0.0
+    lambda_overlap_scale_anchor: 0.0

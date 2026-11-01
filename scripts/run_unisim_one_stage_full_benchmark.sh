@@ -12,8 +12,8 @@ python_bin="${PYTHON_BIN:-/home/dal812658/work/env/vggt-long/bin/python}"
 gpu_ids="${CUDA_VISIBLE_DEVICES:-0}"
 waymo_data_root="${WAYMO_DATA_ROOT:-data/waymo}"
 nuscenes_data_root="${NUSCENES_DATA_ROOT:-data/nuscenes}"
-waymo_output_root="${WAYMO_OUTPUT_ROOT:-exps/waymo-multiview/unisim-one-stage-full}"
-nuscenes_output_root="${NUSCENES_OUTPUT_ROOT:-exps/nuscenes-multiview/unisim-one-stage-full}"
+waymo_output_root="${WAYMO_OUTPUT_ROOT:-exps/waymo-multiview/strict-one-stage-full}"
+nuscenes_output_root="${NUSCENES_OUTPUT_ROOT:-exps/nuscenes-multiview/strict-one-stage-full}"
 read -r -a models <<< "${MODELS:-VGGT VGGT-Omega Pi3 Map}"
 
 waymo_scenes=(
@@ -39,7 +39,7 @@ config_for() {
   local dataset="$1"
   local model="$2"
   case "${dataset}:${model}" in
-    waymo:VGGT) echo "configs/tuning/one-stage-unisim-core-waymo.yaml" ;;
+    waymo:VGGT) echo "configs/tuning/one-stage-strict-waymo-vggt.yaml" ;;
     waymo:VGGT-Omega) echo "configs/tuning/one-stage-unisim-waymo-vggt-omega.yaml" ;;
     waymo:Pi3) echo "configs/tuning/one-stage-unisim-waymo-pi3.yaml" ;;
     waymo:Map) echo "configs/tuning/one-stage-unisim-waymo-map.yaml" ;;
@@ -49,6 +49,25 @@ config_for() {
     nuscenes:Map) echo "configs/tuning/one-stage-unisim-nuscenes-map.yaml" ;;
     *) echo "No UniSim one-stage config for ${dataset}/${model}" >&2; return 1 ;;
   esac
+}
+
+validate_strict_config() {
+  local config="$1"
+  "${python_bin}" - "${config}" <<'PY'
+import sys
+from loop_utils.config_utils import load_config
+
+path = sys.argv[1]
+cfg = load_config(path)["Model"]["rig_aware"]
+if cfg.get("optimization_policy") != "overlap_one_stage":
+    raise SystemExit(f"{path}: optimization_policy is not overlap_one_stage")
+if cfg.get("overlap_use_pairwise_sim3_init", False):
+    raise SystemExit(f"{path}: pairwise Sim(3) initialization must be disabled")
+if float(cfg.get("lambda_pairwise_sim3", 0.0)) != 0.0:
+    raise SystemExit(f"{path}: pairwise Sim(3) factor must be disabled")
+if cfg.get("staged_optimization", False):
+    raise SystemExit(f"{path}: staged_optimization must be disabled")
+PY
 }
 
 run_dataset() {
@@ -62,6 +81,7 @@ run_dataset() {
     local config
     config="$(config_for "${dataset}" "${model}")"
     [[ -f "${config}" ]] || { echo "Missing config: ${config}" >&2; exit 1; }
+    validate_strict_config "${config}"
     for scene in "${scenes[@]}"; do
       local output_dir="${output_root}/${model}/${scene}"
       if [[ -f "${output_dir}/eval_metrics.json" ]]; then

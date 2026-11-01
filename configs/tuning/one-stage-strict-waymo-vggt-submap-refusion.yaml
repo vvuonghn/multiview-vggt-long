@@ -1,0 +1,5 @@
+inherit_from: "configs/tuning/one-stage-strict-waymo-vggt.yaml"
+
+Model:
+  rig_aware:
+    refusion_pose_mode: chunk_sim3

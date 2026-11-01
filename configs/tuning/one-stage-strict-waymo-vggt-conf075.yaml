@@ -1,0 +1,4 @@
+inherit_from: "configs/tuning/one-stage-strict-waymo-vggt.yaml"
+Model:
+  Pointcloud_Save:
+    conf_threshold_coef: 0.75

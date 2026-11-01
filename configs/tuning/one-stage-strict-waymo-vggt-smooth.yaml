@@ -1,0 +1,7 @@
+inherit_from: "configs/tuning/one-stage-strict-waymo-vggt.yaml"
+
+Model:
+  rig_aware:
+    # Streaming checkpoint is selected; the global pass regressed translation
+    # on the Waymo gate.
+    overlap_full_optimize: false

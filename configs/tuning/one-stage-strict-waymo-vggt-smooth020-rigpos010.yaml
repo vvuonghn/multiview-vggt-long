@@ -1,0 +1,8 @@
+inherit_from: "configs/tuning/one-stage-strict-waymo-vggt-smooth020.yaml"
+
+Model:
+  rig_aware:
+    # Weakly observe the shared camera baselines from synchronized VGGT poses.
+    # A robust factor is enough to prevent side-camera center drift without
+    # allowing biased raw baselines to dominate the body trajectory.
+    lambda_relative_position: 0.10
