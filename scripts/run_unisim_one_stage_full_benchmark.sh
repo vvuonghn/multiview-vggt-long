@@ -39,7 +39,9 @@ config_for() {
   local dataset="$1"
   local model="$2"
   case "${dataset}:${model}" in
-    waymo:VGGT) echo "configs/tuning/one-stage-strict-waymo-vggt.yaml" ;;
+    # Use the selected strict one-stage export configuration: same coupled
+    # optimizer, confidence filtering and Sim(3)-consistent point re-fusion.
+    waymo:VGGT) echo "configs/one-stage-strict-waymo-best.yaml" ;;
     waymo:VGGT-Omega) echo "configs/tuning/one-stage-unisim-waymo-vggt-omega.yaml" ;;
     waymo:Pi3) echo "configs/tuning/one-stage-unisim-waymo-pi3.yaml" ;;
     waymo:Map) echo "configs/tuning/one-stage-unisim-waymo-map.yaml" ;;

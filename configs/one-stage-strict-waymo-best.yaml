@@ -5,3 +5,15 @@ inherit_from: "configs/tuning/one-stage-strict-waymo-vggt-smooth020.yaml"
 # constant-velocity factor is evaluated inside that same window objective.
 # Pairwise Sim(3) initialization and the regressive global full-opt pass remain
 # disabled by the inherited configuration.
+Model:
+  Pointcloud_Save:
+    # The strict overlap config used 0.40, which retains low-confidence
+    # monocular tails and disproportionately hurts nearest-neighbour
+    # accuracy.  Match the calibrated Waymo export percentile while keeping
+    # enough points for completeness.
+    conf_threshold_coef: 0.60
+    # Dense maps are aligned by the same chunk Sim(3) optimized by the
+    # overlap point objective.  Keep trajectory export as body+rig poses, but
+    # avoid deforming each internally consistent submap with an independent
+    # per-frame camera-pose warp during point-cloud re-fusion.
+    refusion_pose_mode: chunk_sim3
