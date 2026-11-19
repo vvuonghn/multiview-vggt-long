@@ -1903,7 +1903,20 @@ class VGGT_Long:
 
     def save_pose_consistent_pointclouds(self, rig_aware_result, all_poses):
         """Re-fuse every raw point map with its optimized camera pose and scale."""
-        chunk_scales = np.asarray(rig_aware_result["export"]["chunk_scale"])
+        export = rig_aware_result["export"]
+        chunk_scales = np.asarray(export["chunk_scale"])
+        chunk_rotations = np.asarray(export["chunk_rotation"])
+        chunk_translations = np.asarray(export["chunk_translation"])
+        model_config = self.config.get("Model", {})
+        pose_mode = model_config.get("rig_aware", {}).get(
+            "refusion_pose_mode",
+            model_config.get("Pointcloud_Save", {}).get(
+                "refusion_pose_mode", "camera_pose"
+            ),
+        )
+        if pose_mode not in ("camera_pose", "chunk_sim3"):
+            raise ValueError(f"unsupported rig_aware.refusion_pose_mode: {pose_mode}")
+        print(f"[RigAware] point-cloud re-fusion mode: {pose_mode}")
         for chunk_idx in range(len(self.chunk_indices)):
             chunk_data = np.load(
                 os.path.join(self.result_unaligned_dir, f"chunk_{chunk_idx}.npy"),
@@ -1919,13 +1932,25 @@ class VGGT_Long:
                     f"poses={len(old_poses)}"
                 )
             scale = float(chunk_scales[chunk_idx])
-            for local_idx, global_idx in enumerate(frame_indices):
-                points[local_idx] = transform_frame_points(
-                    points[local_idx],
-                    old_poses[local_idx],
-                    all_poses[global_idx],
-                    scale,
+            if pose_mode == "chunk_sim3":
+                # Raw point maps already share the chunk coordinate system
+                # optimized by the overlap objective. Apply that optimized
+                # Sim(3) directly instead of independently warping each frame.
+                points = (
+                    scale
+                    * np.einsum(
+                        "ij,...j->...i", chunk_rotations[chunk_idx], points
+                    )
+                    + chunk_translations[chunk_idx]
                 )
+            else:
+                for local_idx, global_idx in enumerate(frame_indices):
+                    points[local_idx] = transform_frame_points(
+                        points[local_idx],
+                        old_poses[local_idx],
+                        all_poses[global_idx],
+                        scale,
+                    )
             chunk_data["world_points"] = points
             self.save_chunk_pointcloud(chunk_data, chunk_idx, self.pcd_dir)
         print("[RigAware] saved pose-consistent scaled point-cloud re-fusion")

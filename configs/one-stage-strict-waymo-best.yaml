@@ -12,6 +12,7 @@ Model:
     # accuracy.  Match the calibrated Waymo export percentile while keeping
     # enough points for completeness.
     conf_threshold_coef: 0.60
+  rig_aware:
     # Dense maps are aligned by the same chunk Sim(3) optimized by the
     # overlap point objective.  Keep trajectory export as body+rig poses, but
     # avoid deforming each internally consistent submap with an independent

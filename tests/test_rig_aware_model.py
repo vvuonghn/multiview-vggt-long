@@ -12,6 +12,7 @@ from rig_aware.config import DEFAULT_RIG_AWARE_CONFIG
 from rig_aware.data import _gate_visual_translation_edges
 from rig_aware.model import RigAwareJointModel
 from rig_aware.optimizer import (
+    _initialize_overlap_window,
     _optimize_overlap_one_stage,
     _post_rotation_refinement,
 )
@@ -97,6 +98,33 @@ def _make_model(data):
 
 
 class RigAwareModelTest(unittest.TestCase):
+    def test_overlap_state_propagation_preserves_fixed_metric_scale(self):
+        data = _make_data(chunk_count=2, time_count=1)
+        identity = np.eye(3, dtype=np.float64)
+        data.obs_chunk = np.array([0, 0, 1, 1], dtype=np.int64)
+        data.obs_time = np.zeros(4, dtype=np.int64)
+        data.obs_camera = np.array([0, 1, 0, 1], dtype=np.int64)
+        data.obs_rotation = np.stack([identity] * 4)
+        # The second chunk has a deliberately inconsistent apparent rig
+        # baseline.  A fixed-scale model must not infer scale from it.
+        data.obs_center = np.array(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0],
+             [100.0, 0.0, 0.0], [102.0, 0.0, 0.0]],
+            dtype=np.float64,
+        )
+        model = _make_model(data)
+        model.cfg["optimize_chunk_scale"] = False
+        with torch.no_grad():
+            model.chunk_log_scale[1] = math.log(1.25)
+
+        _initialize_overlap_window(model, 0, 1)
+
+        self.assertAlmostEqual(
+            torch.exp(model.chunk_log_scale[1]).item(), 1.25, places=10
+        )
+        self.assertAlmostEqual(model.chunk_translation[1, 0].item(), -125.0, places=8)
+        self.assertAlmostEqual(model.body_center[0, 0].item(), 0.0, places=8)
+
     def test_unisim_overlap_tie_and_scale_anchor_are_joint_factors(self):
         data = _make_data(chunk_count=2, time_count=1)
         identity = np.eye(3, dtype=np.float64)

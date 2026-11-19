@@ -1,0 +1,6 @@
+inherit_from: "configs/one-stage-strict-waymo-best.yaml"
+
+# Controlled transfer of the validated VGGT strict streaming one-stage policy
+# to Pi3.  Only the foundation model changes in this first Waymo ablation.
+Weights:
+  model: "Pi3"

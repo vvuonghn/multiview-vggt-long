@@ -185,8 +185,12 @@ def refusion(
     )
     if center_mode not in ("body_pose", "chunk_observation"):
         raise ValueError(f"unsupported rig_aware.refusion_center_mode: {center_mode}")
-    pose_mode = config.get("Model", {}).get("rig_aware", {}).get(
-        "refusion_pose_mode", "camera_pose"
+    model_config = config.get("Model", {})
+    pose_mode = model_config.get("rig_aware", {}).get(
+        "refusion_pose_mode",
+        model_config.get("Pointcloud_Save", {}).get(
+            "refusion_pose_mode", "camera_pose"
+        ),
     )
     if pose_mode not in ("camera_pose", "chunk_sim3"):
         raise ValueError(f"unsupported rig_aware.refusion_pose_mode: {pose_mode}")

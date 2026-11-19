@@ -1,0 +1,14 @@
+inherit_from: "configs/one-stage-strict-waymo-best.yaml"
+
+# MapAnything predicts metric geometry.  Keep the validated strict streaming
+# joint objective, but preserve the foundation model's metric scale by solving
+# chunk SE(3), body poses, and the shared rig without trainable chunk scales.
+# The streaming separator initializes each new chunk directly from its shared
+# body poses while preserving the model's fixed unit metric scale.
+Weights:
+  model: "Map"
+
+Model:
+  using_sim3: false
+  rig_aware:
+    optimize_chunk_scale: false

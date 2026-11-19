@@ -1,0 +1,8 @@
+inherit_from: "configs/tuning/one-stage-unisim-waymo-vggt-omega.yaml"
+
+# Strict streaming one-stage Omega ablation.  Each adjacent overlap window
+# jointly optimizes chunk Sim(3), timestamp body poses, and the shared rig.
+# Do not add a second global optimization pass after the streaming solve.
+Model:
+  rig_aware:
+    overlap_full_optimize: false

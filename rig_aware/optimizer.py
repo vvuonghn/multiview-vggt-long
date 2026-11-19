@@ -136,12 +136,33 @@ def _initialize_overlap_window(model, chunk_a, chunk_b):
             as_tuple=False,
         ).flatten()
 
+        fixed_metric_scale = not model.cfg.get("optimize_chunk_scale", True)
+        ref_a_by_time = {
+            int(model.obs_time[index]): int(index)
+            for index in torch.nonzero(
+                (model.obs_chunk == int(chunk_a))
+                & (model.obs_camera == int(model.ref_camera_idx)),
+                as_tuple=False,
+            ).flatten().tolist()
+        }
         rotation_candidates = []
         scale_candidates = []
         for obs_idx in shared_ref.tolist():
             time_idx = int(model.obs_time[obs_idx])
             camera_idx = int(model.obs_camera[obs_idx])
-            target_rotation = body_rotation[time_idx] @ extrinsic_rotation[camera_idx]
+            # A fixed-metric model must not use the pre-alignment body pose as
+            # its separator.  Before chunk B is placed, a shared timestamp's
+            # body initializer is an average of two unrelated local frames
+            # and can be tens of metres wrong.  Propagate the already placed
+            # chunk-A reference observation directly instead.  This is a
+            # closed-form state copy for x0, not a pairwise optimization stage.
+            obs_a_idx = ref_a_by_time.get(time_idx) if fixed_metric_scale else None
+            if obs_a_idx is not None:
+                target_rotation = (
+                    chunk_rotation[chunk_a] @ model.obs_rotation[obs_a_idx]
+                )
+            else:
+                target_rotation = body_rotation[time_idx] @ extrinsic_rotation[camera_idx]
             candidate = target_rotation @ model.obs_rotation[obs_idx].transpose(-1, -2)
             rotation_candidates.append(candidate.detach().cpu().numpy())
 
@@ -177,7 +198,14 @@ def _initialize_overlap_window(model, chunk_a, chunk_b):
             )
         else:
             propagated_rotation = chunk_rotation[chunk_a]
-        if scale_candidates:
+        if fixed_metric_scale:
+            # A metric foundation model (for example MapAnything) requests a
+            # fixed chunk scale.  State propagation must respect that choice;
+            # estimating a new scale from the initially uncertain rig baseline
+            # silently defeats optimize_chunk_scale=false before optimization
+            # even starts.
+            propagated_scale = float(torch.exp(log_scale[chunk_b]))
+        elif scale_candidates:
             propagated_scale = float(np.median(scale_candidates))
         else:
             propagated_scale = float(torch.exp(log_scale[chunk_a]))
@@ -187,10 +215,18 @@ def _initialize_overlap_window(model, chunk_a, chunk_b):
         for obs_idx in shared_ref.tolist():
             time_idx = int(model.obs_time[obs_idx])
             camera_idx = int(model.obs_camera[obs_idx])
-            target_center = (
-                body_center[time_idx]
-                + body_rotation[time_idx] @ extrinsic_translation[camera_idx]
-            )
+            obs_a_idx = ref_a_by_time.get(time_idx) if fixed_metric_scale else None
+            if obs_a_idx is not None:
+                target_center = (
+                    torch.exp(log_scale[chunk_a])
+                    * (chunk_rotation[chunk_a] @ model.obs_center[obs_a_idx])
+                    + chunk_translation[chunk_a]
+                )
+            else:
+                target_center = (
+                    body_center[time_idx]
+                    + body_rotation[time_idx] @ extrinsic_translation[camera_idx]
+                )
             translation_candidates.append(
                 target_center
                 - propagated_scale * (propagated_rotation @ model.obs_center[obs_idx])
@@ -222,7 +258,7 @@ def _initialize_overlap_window(model, chunk_a, chunk_b):
         )
         for obs_idx in torch.nonzero(ref_mask, as_tuple=False).flatten().tolist():
             time_idx = int(model.obs_time[obs_idx])
-            if time_idx in seen_time:
+            if time_idx in seen_time and not fixed_metric_scale:
                 continue
             rotation = chunk_rotation[chunk_b] @ model.obs_rotation[obs_idx]
             center = (

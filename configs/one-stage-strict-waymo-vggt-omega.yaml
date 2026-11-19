@@ -1,0 +1,8 @@
+inherit_from: "configs/one-stage-strict-waymo-best.yaml"
+
+# Transfer the validated VGGT strict one-stage optimizer/export policy to
+# VGGT-Omega without importing Omega's older staged pose-refusion settings.
+# This keeps the same streaming joint objective, velocity prior, confidence
+# filtering, and chunk-Sim(3)-consistent point-cloud export as the VGGT winner.
+Weights:
+  model: "VGGT-Omega"

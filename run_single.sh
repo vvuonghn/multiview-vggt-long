@@ -161,14 +161,18 @@ mkdir -p "${pose_dir}"
 install -m 0644 "${output_dir}/camera_poses_all_views.txt" "${pose_dir}/camera_poses_all_views.txt"
 install -m 0644 "${output_dir}/intrinsic_all_views.txt" "${pose_dir}/intrinsic_all_views.txt"
 install -m 0644 "${output_dir}/eval_metrics.json" "${pose_dir}/eval.json"
-"${python_bin}" tools/campose/export_pose_tree.py \
-    --pose-path "${pose_dir}/camera_poses_all_views.txt" \
-    --gt-dir "${data_dir}" --intrinsics-dir "${pose_dir}"
-"${python_bin}" tools/campose/plot_pose_tree_2d.py \
-    --pose-path "${pose_dir}/camera_poses_all_views.txt" --gt-dir "${data_dir}"
+if [[ -f tools/campose/export_pose_tree.py && -f tools/campose/plot_pose_tree_2d.py ]]; then
+    "${python_bin}" tools/campose/export_pose_tree.py \
+        --pose-path "${pose_dir}/camera_poses_all_views.txt" \
+        --gt-dir "${data_dir}" --intrinsics-dir "${pose_dir}"
+    "${python_bin}" tools/campose/plot_pose_tree_2d.py \
+        --pose-path "${pose_dir}/camera_poses_all_views.txt" --gt-dir "${data_dir}"
+    echo "Camera-pose PLY: ${pose_dir}/pose_vs_GT_mesh.ply"
+    echo "Trajectory PNG: ${pose_dir}/trajectory_heatmap_2d.png"
+else
+    echo "Skipping optional camera-pose visualization: tools/campose scripts are unavailable"
+fi
 
 echo "Run output: ${output_dir}"
 echo "Metrics: ${output_dir}/eval_metrics.json"
 echo "Point cloud: ${output_dir}/pcd/combined_pcd.ply"
-echo "Camera-pose PLY: ${pose_dir}/pose_vs_GT_mesh.ply"
-echo "Trajectory PNG: ${pose_dir}/trajectory_heatmap_2d.png"
